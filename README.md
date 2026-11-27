@@ -38,6 +38,7 @@ As with any third-party tool: use it at your own risk. This project isn't affili
 
 - Everything stays on your PC. No accounts, no telemetry, no web lookups of other players.
 - Session logs are saved locally in the `runs` folder. The `export` command produces versions with Steam IDs replaced by random-looking codes and IP addresses shortened.
+- To notice shared exits across sessions, ds3sm keeps `runs/exit_index.sqlite`: for each address, which players it carried, stored only as salted hashes (no addresses or Steam IDs). Delete the file to reset it, or run with `--no-exit-index` to turn it off.
 
 ## Requirements
 
