@@ -414,10 +414,7 @@ mod tests {
         use crate::netclass::{NetLists, Ranges};
         let lists = NetLists {
             vpn: Some(Ranges::parse("203.0.113.0/24")),
-            datacenter: Some(Ranges::parse(
-                "198.51.100.0/24
-203.0.113.0/24",
-            )),
+            datacenter: Some(Ranges::parse("198.51.100.0/24\n203.0.113.0/24")),
         };
         let ip = |s: &str| s.parse::<Ipv4Addr>().unwrap();
         let home = Some((10796, Some("Charter Communications Inc")));

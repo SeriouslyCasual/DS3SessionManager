@@ -404,6 +404,55 @@ def relay_cost(eps: list[Episode], min_samples: int, pool_runs: bool = False) ->
     return out
 
 
+class CidrList:
+    """IPv4 ranges from a CIDR-per-line file (the X4BNet lists ds3sm reads)."""
+
+    def __init__(self, text: str):
+        spans = []
+        for line in text.splitlines():
+            line = line.split("#")[0].strip()
+            try:
+                n = ipaddress.ip_network(line, strict=False)
+            except ValueError:
+                continue
+            if n.version == 4:
+                spans.append((int(n.network_address), int(n.broadcast_address)))
+        spans.sort()
+        self.starts = [a for a, _ in spans]
+        self.spans = spans
+
+    def __contains__(self, ip: str) -> bool:
+        import bisect
+        try:
+            x = int(ipaddress.IPv4Address(ip))
+        except ValueError:
+            return False
+        i = bisect.bisect_right(self.starts, x) - 1
+        return i >= 0 and self.spans[i][1] >= x
+
+
+def load_list(path: str | None) -> CidrList | None:
+    if not path or not os.path.exists(path):
+        return None
+    with open(path, encoding="utf-8") as f:
+        return CidrList(f.read())
+
+
+def label_from_lists(eps: list[Episode], geo: dict[tuple[str, int], dict],
+                     vpn: CidrList | None, dc: CidrList | None) -> None:
+    """Add list-based network labels to peers whose direct-path address is on
+    a published VPN or datacenter list (runs older than ds3sm's own labels)."""
+    for e in eps:
+        g = geo.get((e.run, e.peer))
+        if g is None or e.path != "direct":
+            continue
+        ip = ip_of(e.remote)
+        if vpn is not None and ip in vpn:
+            g.setdefault("network", set()).add("vpn")
+        elif dc is not None and ip in dc:
+            g.setdefault("network", set()).add("datacenter")
+
+
 # Listed networks whose location is the network's, not the player's ("cloud"
 # is the older name for "datacenter"): left out of E5.
 NOT_PLAYER_LOCATION = {"vpn", "datacenter", "cloud", "sat"}
@@ -507,6 +556,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--home-lon", type=float)
     ap.add_argument("--salt", help="pseudonym salt (default: random per invocation)")
     ap.add_argument("--json", help="write the full result (pseudonymised) to this file")
+    ap.add_argument("--vpn-list", default="geo/x4b-vpn-ipv4.txt",
+                    help="VPN ranges (CIDR per line); peers on it are left out of E5. Skipped if missing")
+    ap.add_argument("--dc-list", default="geo/x4b-datacenter-ipv4.txt",
+                    help="VPN and datacenter ranges; peers on it are left out of E5. Skipped if missing")
     ap.add_argument("--pool-runs", action="store_true",
                     help="E4: group a peer's episodes across all runs (one run file per block)")
     a = ap.parse_args(argv)
@@ -524,6 +577,7 @@ def main(argv: list[str] | None = None) -> int:
         eps += e
         geo.update({(run, sid): v for sid, v in g.items()})
     home = (a.home_lat, a.home_lon) if a.home_lat is not None else None
+    label_from_lists(eps, geo, load_list(a.vpn_list), load_list(a.dc_list))
     cost = relay_cost(eps, a.min_samples, a.pool_runs)
     infl = inflation(eps, geo, home, a.min_samples)
     print_report(eps, cost, infl, name)

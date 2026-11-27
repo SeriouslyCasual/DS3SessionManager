@@ -228,6 +228,16 @@ class Episodes(unittest.TestCase):
             self.assertEqual(paths.inflation(eps, {(run, k): v for k, v in geo.items()}, None, 10), [], label)
         db.close()
 
+    def test_lists_label_old_runs(self):
+        lst = paths.CidrList("# c\n203.0.113.0/24\n2001:db8::/32\nbad\n")
+        self.assertIn("203.0.113.7", lst)
+        self.assertNotIn("203.0.114.1", lst)
+        make_run(self.db, peer_ip=WAN, geo=("CA", "X", 49.0, -123.0, 20, 1000.0, 10.007))
+        run, eps, geo = paths.load_run(self.db, 5 * S)
+        g = {(run, k): v for k, v in geo.items()}
+        paths.label_from_lists(eps, g, None, paths.CidrList(WAN + "/32"))
+        self.assertEqual(paths.inflation(eps, g, None, 10), [])
+
     def test_unknown_accuracy_is_not_called_precise(self):
         make_run(self.db, peer_ip=WAN, geo=("CA", "X", 49.0, -123.0, None, 1000.0, 10.007))
         run, eps, geo = paths.load_run(self.db, 5 * S)
