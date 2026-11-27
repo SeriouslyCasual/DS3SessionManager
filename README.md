@@ -46,6 +46,7 @@ As with any third-party tool: use it at your own risk. This project isn't affili
 - **Run as administrator** for ping measurement. Windows only lets administrators read network timing. Without admin rights, use `--no-etw`: you still see who's connected, but not their ping.
 - Optional, for regions: the free **DB-IP "IP to City Lite"** database (MMDB format) from <https://db-ip.com/db/download/ip-to-city-lite>, saved as `geo/dbip-city-lite.mmdb` next to the program.
 - Optional, for better relay detection and network names: the free **DB-IP "IP to ASN Lite"** database (MMDB format) from <https://db-ip.com/db/download/ip-to-asn-lite>, saved as `geo/dbip-asn-lite.mmdb`.
+- Optional, for recognising VPN and datacenter addresses: the two IPv4 lists from **X4BNet lists_vpn** (MIT licence), <https://github.com/X4BNet/lists_vpn>: `output/vpn/ipv4.txt` saved as `geo/x4b-vpn-ipv4.txt`, and `output/datacenter/ipv4.txt` saved as `geo/x4b-datacenter-ipv4.txt`. Without them, ds3sm still recognises the VPN and datacenter networks it knows by ASN.
 - Optional alternative for regions: MaxMind's free **GeoLite2 City** database (needs a free MaxMind account; download the `GeoLite2-City` database in GeoIP2 Binary `.mmdb` format from <https://www.maxmind.com/en/accounts/current/geoip/downloads>), saved as `geo/GeoLite2-City.mmdb`. Use it with `--geo geo/GeoLite2-City.mmdb`. Unlike DB-IP Lite it gives an accuracy radius for each location. `ds3sm geo-compare --db runs\<run>.sqlite` shows how far the two databases' answers are apart for the players in a session.
 
 ## Building from source
@@ -123,6 +124,7 @@ Steam doesn't always say when it relays a connection, so ds3sm treats a player a
 
 - Inspired by **DS3ConnectionInfo** and **SteamP2PInfo** by tremwil. Their ideas showed this was possible. No code from them is used.
 - IP geolocation and network data by [DB-IP](https://db-ip.com) (CC BY 4.0).
+- VPN and datacenter address lists by [X4BNet lists_vpn](https://github.com/X4BNet/lists_vpn) (MIT), built partly from IPLocate data (CC BY-SA 4.0).
 - Optional GeoLite2 support: this product includes GeoLite2 data created by MaxMind, available from [maxmind.com](https://www.maxmind.com), when you download and use that database.
 - Valve's address space from [RIPEstat](https://stat.ripe.net), and Steam relay site locations from Steam's public relay network configuration.
 - Developed in part as a networking research project. Research notes and progress logs are on the [project site](https://seriouslycasual.github.io/DS3SessionManager/).
