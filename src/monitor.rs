@@ -32,6 +32,7 @@ use crate::etw::{self, ByteOrder};
 use crate::geo::{self, AsnDb, GeoDb, GeoInfo, LatLon, NetKind};
 use crate::jitter::StreamJitter;
 use crate::model::{P2PState, Provenance, RttSample, RttSource, SteamId};
+use crate::netclass::{self, ExitIndex, NetLists, Ranges};
 use crate::pktcap;
 use crate::playerip::{self, Sighting, Source};
 use crate::relay::{self, Detectors, Evidence, Role};
@@ -412,9 +413,17 @@ struct PeerView {
     /// While those arrive, size-and-timing samples are logged but kept out
     /// of the rolling statistics.
     exact_rtt_ns: i128,
-    /// The player's address is a VPN exit, cloud node or satellite ISP
-    /// (`geo::net_kind`): its location is the network's, not the player's.
+    /// The player's address is on a listed VPN, datacenter or satellite
+    /// network (`geo::classify`): its location is the network's, not the
+    /// player's.
     net_kind: Option<NetKind>,
+    /// How many different players the player's exact address has carried
+    /// (this run and earlier ones), when two or more: a shared exit
+    /// (`netclass::ExitIndex`).
+    shared_exit: Option<usize>,
+    /// The direct path's lowest ping is far above the fiber bound for the
+    /// database distance (`netclass::inflated`).
+    inflated: bool,
 }
 
 /// Steam's TCP fallback connection to a peer, with statistics collection on.
@@ -469,6 +478,7 @@ struct RelayCtx<'a> {
     asn: Option<&'a AsnDb>,
     geodb: Option<&'a GeoDb>,
     home: Option<LatLon>,
+    lists: &'a NetLists,
 }
 
 impl RelayCtx<'_> {
@@ -509,6 +519,8 @@ impl PeerView {
             shared_remote: false,
             exact_rtt_ns: 0,
             net_kind: None,
+            shared_exit: None,
+            inflated: false,
         }
     }
 
@@ -610,11 +622,45 @@ pub fn run(args: MonitorArgs) -> Result<()> {
     {
         store.set_meta("geo_db", &f.to_string_lossy())?;
     }
+    // Optional published VPN and datacenter lists (X4BNet lists_vpn).
+    let load_list = |path: &std::path::Path, what: &str| match Ranges::load(path) {
+        Ok(r) => Some(r),
+        Err(e) => {
+            eprintln!("note: {what} list off: {e:#}");
+            None
+        }
+    };
+    let lists = NetLists {
+        vpn: load_list(&args.vpn_list, "VPN"),
+        datacenter: load_list(&args.dc_list, "datacenter"),
+    };
+    store.set_meta(
+        "net_lists",
+        &format!(
+            "vpn={} datacenter={}",
+            lists.vpn.as_ref().map_or(0, Ranges::len),
+            lists.datacenter.as_ref().map_or(0, Ranges::len)
+        ),
+    )?;
+    // Shared-exit index across runs (salted hashes only).
+    let exits = if args.no_exit_index {
+        None
+    } else {
+        match ExitIndex::open(&args.exit_index) {
+            Ok(x) => Some(x),
+            Err(e) => {
+                eprintln!("note: shared-exit index off: {e:#}");
+                None
+            }
+        }
+    };
+    store.set_meta("exit_index", if exits.is_some() { "on" } else { "off" })?;
     let ctx = RelayCtx {
         detectors: args.relay_detect,
         asn: asndb.as_ref(),
         geodb: geodb.as_ref(),
         home,
+        lists: &lists,
     };
 
     // Step 4. `loop` with `break value` makes the loop itself an expression
@@ -856,6 +902,7 @@ pub fn run(args: MonitorArgs) -> Result<()> {
             &mut players,
             &side,
             &ctx,
+            exits.as_ref(),
             &store,
             t,
         )?;
@@ -885,6 +932,29 @@ pub fn run(args: MonitorArgs) -> Result<()> {
                 }
             } else if view.geo_ip != Some(*remote.ip()) {
                 locate(view, *id, remote, &ctx, &store)?;
+            }
+        }
+
+        // 5a. Inflated ping on a direct path (`netclass::inflated`).
+        for (id, _) in &active {
+            let Some(v) = peers.get_mut(id) else { continue };
+            if v.inflated
+                || v.net_kind.is_some()
+                || v.evidence.relayed(&ctx.detectors)
+                || v.on_tcp
+                || v.geo.is_none()
+            {
+                continue;
+            }
+            if let (Some(s), Some(b)) = (v.rtt.summary(), v.bound_ms)
+                && netclass::inflated(s.min, b, s.n)
+            {
+                v.inflated = true;
+                store.event(
+                    t,
+                    "player_network",
+                    &format!("{id} inflated_ping {:.1} {:.1}", s.min, b),
+                )?;
             }
         }
 
@@ -1201,6 +1271,7 @@ fn update_players(
     players: &mut playerip::Matcher,
     side: &SteamSide,
     ctx: &RelayCtx<'_>,
+    exits: Option<&ExitIndex>,
     store: &Store,
     t: i128,
 ) -> Result<()> {
@@ -1244,6 +1315,19 @@ fn update_players(
     for (id, l) in players.resolve(t) {
         let timing = !l.source.exact();
         store.insert_player_link(t, id, l.ip, l.source.as_str(), timing)?;
+        // A shared exit: this exact address has carried another player too.
+        if let (Some(x), false) = (exits, timing)
+            && !geo::is_non_public(IpAddr::V4(l.ip))
+        {
+            let n = x.record(l.ip, id, t)?;
+            if let Some(v) = peers.get_mut(&id) {
+                let shared = (n >= netclass::SHARED_EXIT_PLAYERS).then_some(n);
+                if shared.is_some() && v.shared_exit.is_none() {
+                    store.event(t, "player_network", &format!("{id} shared_exit {n}"))?;
+                }
+                v.shared_exit = shared;
+            }
+        }
         store.event(
             t,
             "player_linked",
@@ -1901,17 +1985,25 @@ fn locate(
     view.distance_km = None;
     view.bound_ms = None;
     view.net_kind = None;
+    view.inflated = false;
     if geo::is_non_public(ip) {
         return Ok(());
     }
-    // A VPN, cloud or satellite network: GeoIP places the network, not the
-    // player, so the row says so (and leaves out the inflation).
-    view.net_kind = ctx
-        .asn
-        .and_then(|db| db.lookup(ip))
-        .and_then(|(n, org)| geo::net_kind(n, org.as_deref()));
+    // A listed VPN, datacenter or satellite network: GeoIP places the
+    // network, not the player, so the row says so (and leaves out the
+    // inflation).
+    let asn = ctx.asn.and_then(|db| db.lookup(ip));
+    view.net_kind = geo::classify(
+        *remote.ip(),
+        asn.as_ref().map(|(n, org)| (*n, org.as_deref())),
+        ctx.lists,
+    );
     if let Some(k) = view.net_kind {
-        store.event(now_ns(), "player_network", &format!("{id} {}", k.label()))?;
+        store.event(
+            now_ns(),
+            "player_network",
+            &format!("{id} {}", k.log_name()),
+        )?;
     }
     let Some(db) = geodb else { return Ok(()) };
     if let Some(g) = db.lookup(ip) {
@@ -2028,7 +2120,7 @@ fn draw(
     } else {
         String::new()
     };
-    let loc_w = if SHOW_IPS { 24 } else { 14 };
+    let loc_w = if SHOW_IPS { 30 } else { 22 };
     out.push_str(&format!(
         "{:<17} {:<16} {:<3} {:<5} {:<4} {remote_head}{:>6} {:>6} {:>6} {:>6} {:>6} {:>5} {:>5} {:>7} {:>7} {:<loc_w$} {:<14} {:>6} {:>6} {:>5}\n",
         "steam_id", "name", "st", "relay", "via", "last", "med", "p95", "sd", "ipdv",
@@ -2119,6 +2211,12 @@ fn draw(
             .map_or_else(|| "-".into(), |g| geo::place_label(g, SHOW_IPS));
         if let Some(k) = v.net_kind {
             player = format!("{player} {}", k.label());
+        }
+        if v.shared_exit.is_some() {
+            player.push_str(" shared");
+        }
+        if v.inflated {
+            player.push_str(" infl+");
         }
         let relay_loc = v.relay_geo.as_ref().map_or_else(|| "-".into(), relay_label);
         let (km, bound) = (v.distance_km, v.bound_ms);
@@ -2218,9 +2316,11 @@ fn draw(
         }
         let name = v.persona.clone().unwrap_or_else(|| "?".into());
         let what = match v.net_kind {
-            Some(NetKind::Vpn) => "a VPN exit",
-            Some(NetKind::Cloud) => "a cloud server or gaming accelerator",
-            Some(NetKind::Satellite) => "a satellite ISP (located at its ground station)",
+            Some(NetKind::Vpn) => "on a listed VPN network",
+            Some(NetKind::Datacenter) => {
+                "in a datacenter (a VPN, cloud server or gaming accelerator)"
+            }
+            Some(NetKind::Satellite) => "a satellite ISP's (located at its ground station)",
             None => "a place the ping rules out",
         };
         let cap = s.map_or_else(String::new, |s| {
@@ -2232,6 +2332,29 @@ fn draw(
         out.push_str(&format!(
             "{name}: the address is {what}, so the player's own location is unknown and infl is left out{cap}\n"
         ));
+    }
+    // The two signals from ds3sm's own data (labelled, never called certain).
+    for (_, v) in shown.iter() {
+        let name = v.persona.clone().unwrap_or_else(|| "?".into());
+        if let Some(n) = v.shared_exit {
+            out.push_str(&format!(
+                "{name}: shared exit, this address has carried {n} different players (this run or earlier): \
+                 likely a VPN, or a mobile carrier's or household's shared address\n"
+            ));
+        }
+        if v.inflated {
+            let s = v.rtt.summary();
+            let detail = match (s, v.bound_ms, v.distance_km) {
+                (Some(s), Some(b), Some(km)) => format!(
+                    " (lowest ping {:.0} ms against {:.1} ms for {km:.0} km)",
+                    s.min, b
+                ),
+                _ => String::new(),
+            };
+            out.push_str(&format!(
+                "{name}: inflated ping{detail}: likely a VPN exit far from the player, or a long detour\n"
+            ));
+        }
     }
 
     // Relay details: the relay server and every endpoint counted for the peer.
@@ -2644,6 +2767,7 @@ mod relay_step_tests {
                     lat: 48.4,
                     lon: -123.4,
                 }),
+                lists: &NetLists::default(),
             };
             update_relays(
                 active,

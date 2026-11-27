@@ -358,7 +358,13 @@ def load_run(path: str, settle_ns: int) -> tuple[str, list[Episode], dict[int, d
                 f"SELECT steam_id, country, lat, lon, accuracy_km, distance_km, fiber_bound_ms FROM geo {where}"
             ):
                 geo[sid] = {"country": cc, "lat": lat, "lon": lon, "accuracy_km": acc,
-                            "distance_km": dist, "bound_ms": bound}
+                            "distance_km": dist, "bound_ms": bound, "network": set()}
+        # ds3sm's network labels (listed VPN, datacenter or satellite network;
+        # shared exit; inflated ping), from `player_network` events.
+        for (detail,) in db.execute("SELECT detail FROM event WHERE kind = 'player_network'"):
+            parts = (detail or "").split()
+            if len(parts) >= 2 and parts[0].isdigit() and int(parts[0]) in geo:
+                geo[int(parts[0])]["network"].add(parts[1])
         return run, eps, geo
     finally:
         db.close()
@@ -398,15 +404,24 @@ def relay_cost(eps: list[Episode], min_samples: int, pool_runs: bool = False) ->
     return out
 
 
+# Listed networks whose location is the network's, not the player's ("cloud"
+# is the older name for "datacenter"): left out of E5.
+NOT_PLAYER_LOCATION = {"vpn", "datacenter", "cloud", "sat"}
+
+
 def inflation(eps: list[Episode], geo: dict[tuple[str, int], dict], home: tuple[float, float] | None,
               min_samples: int) -> list[dict]:
-    """Per peer (pooled over its direct internet episodes): distance, bound and inflation."""
+    """Per peer (pooled over its direct internet episodes): distance, bound and inflation.
+
+    Peers on a listed VPN, datacenter or satellite network are left out (their
+    database location is the network's); shared-exit and inflated-ping labels
+    are kept in `network` for the note."""
     pooled: dict[int, dict] = {}
     for e in eps:
         if e.path != "direct" or is_private(ip_of(e.remote)) or e.stats.get("n_rtt", 0) < min_samples:
             continue
         g = geo.get((e.run, e.peer))
-        if not g:
+        if not g or g.get("network", set()) & NOT_PLAYER_LOCATION:
             continue
         dist, bound = g["distance_km"], g["bound_ms"]
         if home and g["lat"] is not None and g["lon"] is not None:
@@ -416,7 +431,8 @@ def inflation(eps: list[Episode], geo: dict[tuple[str, int], dict], home: tuple[
             continue
         p = pooled.setdefault(e.peer, {"peer": e.peer, "country": g["country"], "distance_km": dist,
                                        "bound_ms": bound, "accuracy_km": g["accuracy_km"],
-                                       "rtt_min": math.inf, "p50s": [], "n_rtt": 0})
+                                       "rtt_min": math.inf, "p50s": [], "n_rtt": 0, "network": set()})
+        p["network"] |= g.get("network", set())
         p["rtt_min"] = min(p["rtt_min"], e.stats["rtt_min"])
         p["p50s"].append(e.stats["rtt_p50"])
         p["n_rtt"] += e.stats["n_rtt"]
@@ -429,6 +445,7 @@ def inflation(eps: list[Episode], geo: dict[tuple[str, int], dict], home: tuple[
         acc = p["accuracy_km"]
         # None = the database gives no accuracy radius (DB-IP Lite doesn't).
         p["coarse"] = None if acc is None else bool(p["distance_km"] and acc > p["distance_km"] / 2)
+        p["network"] = sorted(p["network"])
         out.append(p)
     out.sort(key=lambda r: r["distance_km"] or 0)
     return out
@@ -470,7 +487,7 @@ def print_report(eps: list[Episode], cost: list[dict], infl: list[dict], name) -
         return
     print(f"  {'peer':<12} {'cc':<3} {'km':>7} {'bound':>7} {'min':>7} {'p50':>7} {'x min':>6} {'x p50':>6}  note")
     for r in infl:
-        note = {True: "coarse", False: "", None: "acc?"}[r["coarse"]]
+        note = " ".join(x for x in [{True: "coarse", False: "", None: "acc?"}[r["coarse"]], *r.get("network", [])] if x)
         print(f"  {name(r['peer']):<12} {r['country'] or '-':<3} {_f(r['distance_km'], 0):>7} "
               f"{_f(r['bound_ms']):>7} {_f(r['rtt_min']):>7} {_f(r['rtt_p50']):>7} "
               f"{_f(r['inflation_min'], 2):>6} {_f(r['inflation_p50'], 2):>6}  {note}")

@@ -35,6 +35,7 @@ mod geocmp; // `geo-compare`: two GeoIP databases side by side
 mod gturn; // the relay wrapper's header (names a relayed player's address)
 mod jitter; // RFC 3550 jitter on a peer's periodic packet stream
 mod model; // shared data types (SteamId, P2PState, ...)
+mod netclass; // VPN and datacenter lists, shared exits, inflated ping
 mod playerip; // links relayed players to their own public addresses
 mod relay; // detects relayed sessions and which relay endpoints carry them
 mod stats; // rolling median / p95 / jitter
@@ -150,6 +151,21 @@ pub struct MonitorArgs {
     /// name other endpoints' networks. Skipped if missing.
     #[arg(long, default_value = "geo/dbip-asn-lite.mmdb")]
     pub asn: PathBuf,
+    /// Known VPN networks, one CIDR per line (X4BNet lists_vpn,
+    /// output/vpn/ipv4.txt, MIT licence). Skipped if missing.
+    #[arg(long, default_value = "geo/x4b-vpn-ipv4.txt")]
+    pub vpn_list: PathBuf,
+    /// VPN and datacenter networks, one CIDR per line (X4BNet lists_vpn,
+    /// output/datacenter/ipv4.txt, MIT licence). Skipped if missing.
+    #[arg(long, default_value = "geo/x4b-datacenter-ipv4.txt")]
+    pub dc_list: PathBuf,
+    /// Local index of which players each address has carried (salted hashes
+    /// only), to notice shared exits across runs.
+    #[arg(long, default_value = "runs/exit_index.sqlite")]
+    pub exit_index: PathBuf,
+    /// Don't keep the shared-exit index.
+    #[arg(long)]
+    pub no_exit_index: bool,
     /// Which relay detectors decide whether a peer is relayed: F (Steam's
     /// flag), P (traffic pattern), A (ASN database), L (built-in Valve list).
     /// All are always evaluated and logged; e.g. `--relay-detect F,P`.

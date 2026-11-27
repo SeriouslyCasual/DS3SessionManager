@@ -21,7 +21,7 @@
 //! route, relay, VPN).
 
 use anyhow::{Context, Result};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
 
 // `const` items are compile-time constants. The convention is UPPER_SNAKE_CASE.
@@ -193,11 +193,12 @@ pub fn disagreement_km(a: &GeoInfo, b: &GeoInfo) -> Option<f64> {
 /// An address whose GeoIP location is a network's, not the player's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NetKind {
-    /// A VPN exit: the player can be anywhere.
+    /// A listed VPN network: the player can be anywhere.
     Vpn,
-    /// A cloud server or gaming accelerator node: the player is somewhere
-    /// behind it, often far away (Run 1b: several "Hong Kong" players).
-    Cloud,
+    /// A datacenter (cloud, hosting, gaming accelerator, or a VPN on rented
+    /// servers): never a home connection, so the player is somewhere behind
+    /// it, often far away (Run 1b: several "Hong Kong" players).
+    Datacenter,
     /// A satellite ISP: located at the ground station, not the dish.
     Satellite,
 }
@@ -206,9 +207,39 @@ impl NetKind {
     pub fn label(self) -> &'static str {
         match self {
             NetKind::Vpn => "vpn",
-            NetKind::Cloud => "cloud",
+            NetKind::Datacenter => "dc/vpn",
             NetKind::Satellite => "sat",
         }
+    }
+
+    /// The name used in the run log (`player_network` events).
+    pub fn log_name(self) -> &'static str {
+        match self {
+            NetKind::Vpn => "vpn",
+            NetKind::Datacenter => "datacenter",
+            NetKind::Satellite => "sat",
+        }
+    }
+}
+
+/// Classify an address from every listed source: the published VPN and
+/// datacenter ranges (`netclass::NetLists`) and the ASN database
+/// (`net_kind`). A listed VPN wins over a satellite ISP, which wins over a
+/// datacenter. `None` means no list knows it: most likely a home connection.
+pub fn classify(
+    ip: Ipv4Addr,
+    asn: Option<(u32, Option<&str>)>,
+    lists: &crate::netclass::NetLists,
+) -> Option<NetKind> {
+    let by_asn = asn.and_then(|(n, org)| net_kind(n, org));
+    if lists.in_vpn(ip) || by_asn == Some(NetKind::Vpn) {
+        Some(NetKind::Vpn)
+    } else if by_asn == Some(NetKind::Satellite) {
+        Some(NetKind::Satellite)
+    } else if lists.in_datacenter(ip) || by_asn == Some(NetKind::Datacenter) {
+        Some(NetKind::Datacenter)
+    } else {
+        None
     }
 }
 
@@ -252,16 +283,24 @@ pub fn net_kind(asn: u32, org: Option<&str>) -> Option<NetKind> {
         return Some(NetKind::Satellite);
     }
     if CLOUD_ASNS.contains(&asn) {
-        return Some(NetKind::Cloud);
+        return Some(NetKind::Datacenter);
     }
     let org = org?.to_ascii_lowercase();
     if org.contains("vpn") {
         Some(NetKind::Vpn)
-    } else if ["hosting", "datacenter", "data center", "cloud", "server"]
-        .iter()
-        .any(|k| org.contains(k))
+    } else if [
+        "hosting",
+        "datacenter",
+        "data center",
+        "cloud",
+        "server",
+        "vps",
+        "colocation",
+    ]
+    .iter()
+    .any(|k| org.contains(k))
     {
-        Some(NetKind::Cloud)
+        Some(NetKind::Datacenter)
     } else {
         None
     }
@@ -370,6 +409,47 @@ mod tests {
         assert!((d - 111.2).abs() < 0.5, "{d}");
     }
 
+    #[test]
+    fn classify_combines_lists_and_asn() {
+        use crate::netclass::{NetLists, Ranges};
+        let lists = NetLists {
+            vpn: Some(Ranges::parse("203.0.113.0/24")),
+            datacenter: Some(Ranges::parse(
+                "198.51.100.0/24
+203.0.113.0/24",
+            )),
+        };
+        let ip = |s: &str| s.parse::<Ipv4Addr>().unwrap();
+        let home = Some((10796, Some("Charter Communications Inc")));
+        // On the VPN list: vpn, even if the ASN looks like a home ISP.
+        assert_eq!(
+            classify(ip("203.0.113.5"), home, &lists),
+            Some(NetKind::Vpn)
+        );
+        // On the datacenter list only.
+        assert_eq!(
+            classify(ip("198.51.100.5"), home, &lists),
+            Some(NetKind::Datacenter)
+        );
+        // Listed by ASN alone (E6's Surfshark exit), with no list files.
+        let none = NetLists::default();
+        assert_eq!(
+            classify(
+                ip("192.0.2.1"),
+                Some((209854, Some("Cyberzone S.A."))),
+                &none
+            ),
+            Some(NetKind::Vpn)
+        );
+        assert_eq!(
+            classify(ip("192.0.2.1"), Some((14593, None)), &lists),
+            Some(NetKind::Satellite)
+        );
+        // Nothing knows it: a home connection.
+        assert_eq!(classify(ip("192.0.2.1"), home, &lists), None);
+        assert_eq!(classify(ip("192.0.2.1"), None, &none), None);
+    }
+
     /// The networks of Run 1b's unusual players, by the names DB-IP gives.
     #[test]
     fn vpn_cloud_and_satellite_networks_are_recognised() {
@@ -383,7 +463,7 @@ mod tests {
         );
         assert_eq!(
             net_kind(137263, Some("NETEASE (HONG KONG) LIMITED")),
-            Some(NetKind::Cloud)
+            Some(NetKind::Datacenter)
         );
         assert_eq!(
             net_kind(14593, Some("Space Exploration Technologies Corporation")),
@@ -396,7 +476,10 @@ mod tests {
             Some(NetKind::Vpn)
         );
         assert_eq!(net_kind(1, Some("Example VPN Ltd")), Some(NetKind::Vpn));
-        assert_eq!(net_kind(1, Some("Some Hosting GmbH")), Some(NetKind::Cloud));
+        assert_eq!(
+            net_kind(1, Some("Some Hosting GmbH")),
+            Some(NetKind::Datacenter)
+        );
         // Home ISPs from the same run: no flag.
         for (n, org) in [
             (10796, "Charter Communications Inc"),

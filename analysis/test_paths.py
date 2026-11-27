@@ -212,6 +212,22 @@ class Episodes(unittest.TestCase):
         self.assertAlmostEqual(r["nrep"], 0.1)  # the relay's 10 %, not the direct address's 100 %
         self.assertAlmostEqual(r["rtt_p50"], 22.0)
 
+    def test_e5_leaves_out_listed_networks(self):
+        make_run(self.db, peer_ip=WAN, geo=("CA", "X", 49.0, -123.0, 20, 1000.0, 10.007))
+        db = sqlite3.connect(self.db)
+        db.execute("INSERT INTO event VALUES (?, 'player_network', ?)", (S, f"{PEER} inflated_ping 120.0 10.0"))
+        db.commit()
+        run, eps, geo = paths.load_run(self.db, 5 * S)
+        infl = paths.inflation(eps, {(run, k): v for k, v in geo.items()}, None, 10)
+        self.assertEqual(infl[0]["network"], ["inflated_ping"])  # kept, with its label
+        for label in ("datacenter", "cloud", "vpn"):
+            db.execute("DELETE FROM event WHERE kind = 'player_network'")
+            db.execute("INSERT INTO event VALUES (?, 'player_network', ?)", (S, f"{PEER} {label}"))
+            db.commit()
+            run, eps, geo = paths.load_run(self.db, 5 * S)
+            self.assertEqual(paths.inflation(eps, {(run, k): v for k, v in geo.items()}, None, 10), [], label)
+        db.close()
+
     def test_unknown_accuracy_is_not_called_precise(self):
         make_run(self.db, peer_ip=WAN, geo=("CA", "X", 49.0, -123.0, None, 1000.0, 10.007))
         run, eps, geo = paths.load_run(self.db, 5 * S)
