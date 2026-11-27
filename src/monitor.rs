@@ -854,6 +854,16 @@ pub fn run(args: MonitorArgs) -> Result<()> {
                 store.insert_state(t, *id, &view.state)?;
                 view.last_logged_state = Some(view.state.clone());
                 store.event(t, "peer_left", &id.to_string())?;
+                // The session's own direct stream ends with it.
+                players.session_ended(*id, t);
+                if let Some(e) = view.player_ep.take()
+                    && by_endpoint.get(&e) == Some(id)
+                    && !view.relay_eps.contains(&e)
+                {
+                    by_endpoint.remove(&e);
+                    traffic.remove(&e);
+                    store.event(t, "player_stream_unattributed", &format!("{id} {e}"))?;
+                }
             }
             if !current.contains(id) {
                 view.unseen_since = None;

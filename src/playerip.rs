@@ -118,9 +118,20 @@ pub struct Matcher {
     /// The newest endpoint whose checks named each credential.
     cred_ep: HashMap<Cred, (SocketAddrV4, i128)>,
     links: HashMap<SteamId, Link>,
+    /// When each player's last session ended: endpoints seen up to then
+    /// belonged to that session, not to the player's next one.
+    ended: HashMap<SteamId, i128>,
 }
 
 impl Matcher {
+    /// The player's session ended (Steam no longer lists it). Its link (the
+    /// player's address) is kept, but endpoints seen so far stop counting as
+    /// the player's direct stream: E6 Run 2 counted the previous session's
+    /// VPN exit for 2 s after a re-summon through another exit.
+    pub fn session_ended(&mut self, id: SteamId, t_ns: i128) {
+        self.ended.insert(id, t_ns);
+    }
+
     /// A relayed player's relay episode started (it became relayed, or Steam
     /// moved it to another relay endpoint).
     pub fn relay_start(&mut self, id: SteamId, t_ns: i128) {
@@ -181,16 +192,19 @@ impl Matcher {
     /// and jitter): the one sending its checks, else its newest direct stream.
     pub fn direct_endpoint(&self, id: SteamId) -> Option<SocketAddrV4> {
         let ip = self.links.get(&id)?.ip;
+        let since = self.ended.get(&id).copied().unwrap_or(i128::MIN);
         let by_cred = self
             .cred_ep
             .iter()
-            .filter(|(c, (e, _))| self.cred_owner.get(*c) == Some(&id) && *e.ip() == ip)
+            .filter(|(c, (e, t))| {
+                self.cred_owner.get(*c) == Some(&id) && *e.ip() == ip && *t > since
+            })
             .max_by_key(|(_, (_, t))| *t)
             .map(|(_, (e, _))| *e);
         by_cred.or_else(|| {
             self.sightings
                 .iter()
-                .filter(|s| s.source == Source::Direct && *s.ep.ip() == ip)
+                .filter(|s| s.source == Source::Direct && *s.ep.ip() == ip && s.t_ns > since)
                 .max_by_key(|s| s.t_ns)
                 .map(|s| s.ep)
         })
@@ -319,6 +333,23 @@ mod tests {
     }
     fn cred(c: u8) -> Cred {
         [c; 16]
+    }
+
+    #[test]
+    fn a_new_session_drops_the_old_direct_endpoint() {
+        let mut m = Matcher::default();
+        m.relay_start(SteamId(1), 100 * S);
+        see(&mut m, 20, 16597, 99, Source::Direct);
+        m.resolve(130 * S);
+        assert_eq!(m.direct_endpoint(SteamId(1)), Some(ep(20, 16597)));
+        // The session ends; the player's address is still known...
+        m.session_ended(SteamId(1), 200 * S);
+        assert_eq!(m.link(SteamId(1)).map(|l| l.ip), Some(ip(20)));
+        // ...but the old stream no longer counts for the next session.
+        assert_eq!(m.direct_endpoint(SteamId(1)), None);
+        // A fresh stream from the same address after the end counts again.
+        see(&mut m, 20, 40000, 210, Source::Direct);
+        assert_eq!(m.direct_endpoint(SteamId(1)), Some(ep(20, 40000)));
     }
 
     #[test]
