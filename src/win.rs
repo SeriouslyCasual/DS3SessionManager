@@ -141,3 +141,88 @@ pub fn is_admin() -> bool {
     // SAFETY: no arguments; returns a BOOL.
     unsafe { IsUserAnAdmin().as_bool() }
 }
+
+/// This process's own resource use (E8): CPU time so far and memory now.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SelfUsage {
+    pub user_ms: f64,
+    pub kernel_ms: f64,
+    /// Physical memory in use (working set), bytes.
+    pub working_set: u64,
+    /// Memory committed to this process alone (private bytes), bytes.
+    pub private: u64,
+}
+
+/// A FILETIME duration (100 ns units) in milliseconds.
+fn filetime_ms(f: windows::Win32::Foundation::FILETIME) -> f64 {
+    ((u64::from(f.dwHighDateTime) << 32) | u64::from(f.dwLowDateTime)) as f64 / 10_000.0
+}
+
+/// CPU time and memory of this process. Only reads counters about ds3sm
+/// itself; no other process is opened.
+pub fn self_usage() -> Option<SelfUsage> {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
+    use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    let (mut c, mut e, mut k, mut u) = (
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+    );
+    let mut m = PROCESS_MEMORY_COUNTERS_EX {
+        cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: GetCurrentProcess returns a pseudo-handle that needs no
+    // closing; the out-pointers point to live locals of the right types, and
+    // `cb` gives the size of the (extended) counters struct.
+    unsafe {
+        let h = GetCurrentProcess();
+        GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u).ok()?;
+        GetProcessMemoryInfo(h, (&raw mut m).cast(), m.cb).ok()?;
+    }
+    Some(SelfUsage {
+        user_ms: filetime_ms(u),
+        kernel_ms: filetime_ms(k),
+        working_set: m.WorkingSetSize as u64,
+        private: m.PrivateUsage as u64,
+    })
+}
+
+/// Whole-system CPU time so far, in ms: (idle, kernel including idle, user),
+/// summed over all cores. Packet Monitor and the kernel trace run inside
+/// Windows, so their cost shows here rather than in [`self_usage`].
+pub fn system_times() -> Option<(f64, f64, f64)> {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::Threading::GetSystemTimes;
+    let (mut i, mut k, mut u) = (
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+    );
+    // SAFETY: the three out-pointers point to live FILETIME locals.
+    unsafe { GetSystemTimes(Some(&mut i), Some(&mut k), Some(&mut u)).ok()? };
+    Some((filetime_ms(i), filetime_ms(k), filetime_ms(u)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn self_usage_reads_this_process() {
+        let a = self_usage().expect("own counters");
+        // Burn a little CPU, then the user time must not go backwards.
+        let mut x = 0u64;
+        for i in 0..2_000_000u64 {
+            x = x.wrapping_add(i * i);
+        }
+        std::hint::black_box(x);
+        let b = self_usage().unwrap();
+        assert!(b.user_ms + b.kernel_ms >= a.user_ms + a.kernel_ms);
+        assert!(b.working_set > 0 && b.private > 0);
+        let (idle, kernel, user) = system_times().expect("system counters");
+        assert!(kernel >= idle && user >= 0.0);
+    }
+}

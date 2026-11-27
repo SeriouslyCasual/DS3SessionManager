@@ -154,6 +154,18 @@ CREATE TABLE IF NOT EXISTS player_link (
     source TEXT NOT NULL,
     by_timing INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS overhead (
+    t_ns INTEGER NOT NULL,
+    cpu_user_ms REAL,
+    cpu_kernel_ms REAL,
+    working_set INTEGER,
+    private_bytes INTEGER,
+    sys_idle_ms REAL,
+    sys_kernel_ms REAL,
+    sys_user_ms REAL,
+    pktmon_events INTEGER,
+    header_reading TEXT
+);
 CREATE INDEX IF NOT EXISTS traffic_by_ep ON traffic (remote_ip, remote_port, t_ns);
 CREATE INDEX IF NOT EXISTS rtt_by_peer ON rtt (steam_id, t_ns);
 CREATE INDEX IF NOT EXISTS state_by_peer ON p2p_state (steam_id, t_ns);
@@ -506,6 +518,36 @@ impl Store {
         Ok(())
     }
 
+    /// One E8 overhead sample: ds3sm's own CPU time and memory, the
+    /// system's CPU time (all running totals, so any interval can be
+    /// computed afterwards), Packet Monitor's packet events so far, and the
+    /// relay header reader's state (on, off, paused).
+    pub fn insert_overhead(
+        &self,
+        t_ns: i128,
+        me: Option<crate::win::SelfUsage>,
+        sys: Option<(f64, f64, f64)>,
+        pktmon_events: u64,
+        header_reading: &str,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO overhead VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                t_ns as i64,
+                me.map(|m| m.user_ms),
+                me.map(|m| m.kernel_ms),
+                me.map(|m| m.working_set as i64),
+                me.map(|m| m.private as i64),
+                sys.map(|s| s.0),
+                sys.map(|s| s.1),
+                sys.map(|s| s.2),
+                pktmon_events as i64,
+                header_reading,
+            ],
+        )?;
+        Ok(())
+    }
+
     /// Append a free-form event (e.g. "game_pid", "peer_left", "stop").
     pub fn event(&self, t_ns: i128, kind: &str, detail: &str) -> Result<()> {
         self.conn.execute(
@@ -772,6 +814,38 @@ mod tests {
     use super::*;
     use crate::model::RttSource;
     use std::net::SocketAddrV4;
+
+    #[test]
+    fn overhead_rows_keep_running_totals() {
+        let dir = std::env::temp_dir().join(format!("ds3sm-overhead-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let s = Store::open(&dir.join("run.sqlite")).unwrap();
+        let me = crate::win::SelfUsage {
+            user_ms: 120.0,
+            kernel_ms: 30.0,
+            working_set: 20 << 20,
+            private: 12 << 20,
+        };
+        s.insert_overhead(1, Some(me), Some((900.0, 1000.0, 400.0)), 5000, "on")
+            .unwrap();
+        s.insert_overhead(2, None, None, 0, "off").unwrap();
+        let rows: Vec<(f64, i64, i64, String)> = s
+            .conn
+            .prepare("SELECT coalesce(cpu_user_ms, -1), coalesce(private_bytes, -1), pktmon_events, header_reading FROM overhead ORDER BY t_ns")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        assert_eq!(rows[0], (120.0, 12 << 20, 5000, "on".into()));
+        assert_eq!(
+            rows[1],
+            (-1.0, -1, 0, "off".into()),
+            "missing counters stay NULL"
+        );
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn roundtrip_and_export_hides_identifiers() {

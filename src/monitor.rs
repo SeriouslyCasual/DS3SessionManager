@@ -726,6 +726,7 @@ pub fn run(args: MonitorArgs) -> Result<()> {
     let mut next_poll = Instant::now();
     let mut last_pid_check = Instant::now();
     let mut last_traffic_log = Instant::now();
+    let mut last_overhead_log: Option<Instant> = None;
     // TCP fallback state, on by default (off with `--no-tcp`), ETW needed. Separate from every
     // UDP structure above (`tcp.rs`).
     let mut tcp_paths =
@@ -1017,6 +1018,19 @@ pub fn run(args: MonitorArgs) -> Result<()> {
             }
         }
 
+        // 5c. E8: ds3sm's own CPU and memory, and the system's CPU, every
+        //     10 s (the first sample right away, as the baseline).
+        if last_overhead_log.is_none_or(|l| l.elapsed() >= Duration::from_secs(10)) {
+            last_overhead_log = Some(Instant::now());
+            store.insert_overhead(
+                t,
+                win::self_usage(),
+                win::system_times(),
+                hdr.packet_events(),
+                hdr.status(),
+            )?;
+        }
+
         // 6. Traffic snapshot every 5 s.
         if last_traffic_log.elapsed() >= Duration::from_secs(5) {
             last_traffic_log = Instant::now();
@@ -1199,6 +1213,15 @@ impl RelayHeader {
             self.start(store)?;
         }
         Ok(())
+    }
+
+    /// Packet Monitor's packet events since start (E8 overhead log).
+    fn packet_events(&self) -> u64 {
+        self.events
+            + self
+                .cap
+                .as_ref()
+                .map_or(0, |c| c.events.load(Ordering::Relaxed))
     }
 
     fn tally(&mut self) {
