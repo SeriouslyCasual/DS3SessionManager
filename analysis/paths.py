@@ -291,8 +291,9 @@ def episode_stats(db: sqlite3.Connection, ep: Episode, settle_ns: int) -> dict:
         return d
     cols = {r[1] for r in db.execute("PRAGMA table_info(traffic)")}
     jit_col = "jit_in_ms" if "jit_in_ms" in cols else "NULL"
+    role_col = "role" if "role" in cols else "NULL"
     rows = db.execute(
-        f"SELECT t_ns, remote_ip, remote_port, pps_in, {jit_col} FROM traffic "
+        f"SELECT t_ns, remote_ip, remote_port, pps_in, {jit_col}, {role_col} FROM traffic "
         "WHERE steam_id = ? AND t_ns BETWEEN ? AND ? ORDER BY t_ns",
         (ep.peer, lo, hi),
     ).fetchall()
@@ -309,7 +310,9 @@ def episode_stats(db: sqlite3.Connection, ep: Episode, settle_ns: int) -> dict:
     # no-reply share says nothing about the path in use.
     if {"stun_req", "stun_matched"} <= cols and ep.path != "tcp":
         req = mat = 0
-        for ip, port in {(r[1], r[2]) for r in rows}:
+        # A relayed player's own direct stream (role player_direct) carries its
+        # jitter, but checks sent there test another path: keep them out.
+        for ip, port in {(r[1], r[2]) for r in rows if r[5] != "player_direct"}:
             c = db.execute(
                 "SELECT stun_req, stun_matched FROM traffic WHERE steam_id = ? AND remote_ip = ? AND remote_port = ? "
                 "AND t_ns BETWEEN ? AND ? AND stun_req IS NOT NULL ORDER BY t_ns",

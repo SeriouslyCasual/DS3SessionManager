@@ -192,6 +192,26 @@ class Episodes(unittest.TestCase):
         self.assertIsNone(r["jit_in_ms"])
         self.assertEqual(r["game_stream_share"], 0.0)
 
+    def test_player_direct_stream_gives_jitter_not_no_reply(self):
+        # E6: the relay carries only check replies (~2/s); the player's own
+        # address carries the game stream, plus checks of ours that go unanswered.
+        make_run(self.db, pps=2.0)
+        db = sqlite3.connect(self.db)
+        for sec in range(60, 120, 5):
+            db.execute(
+                "INSERT INTO traffic (t_ns, steam_id, remote_ip, remote_port, role, pps_in, pps_out, pkts_in, "
+                "pkts_out, bytes_in, bytes_out, max_gap_in_ms, jit_in_ms, stun_req, stun_matched, stun_lost) "
+                "VALUES (?,?,?,?,'player_direct',21,0.8,0,0,0,0,0,3.0,?,0,0)",
+                (sec * S + S // 2, PEER, WAN, 61020, (sec - 60) // 5 * 4),
+            )
+        db.commit()
+        db.close()
+        _, eps, _ = paths.load_run(self.db, 5 * S)
+        r = eps[1].stats
+        self.assertAlmostEqual(r["jit_in_ms"], 3.0)
+        self.assertAlmostEqual(r["nrep"], 0.1)  # the relay's 10 %, not the direct address's 100 %
+        self.assertAlmostEqual(r["rtt_p50"], 22.0)
+
     def test_unknown_accuracy_is_not_called_precise(self):
         make_run(self.db, peer_ip=WAN, geo=("CA", "X", 49.0, -123.0, None, 1000.0, 10.007))
         run, eps, geo = paths.load_run(self.db, 5 * S)

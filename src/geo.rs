@@ -221,6 +221,8 @@ const VPN_ASNS: &[u32] = &[
     212238, // Datacamp, Run 1b
     136787, // TEFINCOM (NordVPN)
     147049, // PacketHub
+    209854, // Cyberzone S.A. (Surfshark), E6
+    62240,  // Clouvider (hosting used for VPN exits), E6
 ];
 const CLOUD_ASNS: &[u32] = &[
     137263, // NetEase Hong Kong (UU accelerator), Run 1b
@@ -386,6 +388,12 @@ mod tests {
         assert_eq!(
             net_kind(14593, Some("Space Exploration Technologies Corporation")),
             Some(NetKind::Satellite)
+        );
+        // E6: the three Surfshark exits, of which only Datacamp was known.
+        assert_eq!(net_kind(209854, Some("Cyberzone S.A.")), Some(NetKind::Vpn));
+        assert_eq!(
+            net_kind(62240, Some("Clouvider Limited")),
+            Some(NetKind::Vpn)
         );
         assert_eq!(net_kind(1, Some("Example VPN Ltd")), Some(NetKind::Vpn));
         assert_eq!(net_kind(1, Some("Some Hosting GmbH")), Some(NetKind::Cloud));

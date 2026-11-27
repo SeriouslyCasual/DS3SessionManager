@@ -848,7 +848,17 @@ pub fn run(args: MonitorArgs) -> Result<()> {
 
         // 4b. Relayed players' own addresses.
         hdr.guard(&store)?;
-        update_players(&active, &mut peers, &mut players, &side, &ctx, &store, t)?;
+        update_players(
+            &active,
+            &mut peers,
+            &mut by_endpoint,
+            &mut traffic,
+            &mut players,
+            &side,
+            &ctx,
+            &store,
+            t,
+        )?;
 
         // 5. Place the player, unless Steam's remote turned out to be a relay
         //    (then use the player's linked address, if any).
@@ -1186,6 +1196,8 @@ const DIRECT_FRESH_NS: i128 = 15_000_000_000;
 fn update_players(
     active: &[(SteamId, P2PState)],
     peers: &mut HashMap<SteamId, PeerView>,
+    by_endpoint: &mut HashMap<SocketAddrV4, SteamId>,
+    traffic: &mut HashMap<SocketAddrV4, Traffic>,
     players: &mut playerip::Matcher,
     side: &SteamSide,
     ctx: &RelayCtx<'_>,
@@ -1244,13 +1256,49 @@ fn update_players(
     }
     for (id, v) in peers.iter_mut() {
         v.player_link = players.link(*id);
-        v.player_ep = if v.evidence.remote_is_relay(&det) {
+        let new_ep = if v.evidence.remote_is_relay(&det) {
             players.direct_endpoint(*id)
         } else {
             None
         };
+        // Count the player's own stream for it (so its packets, rates and
+        // jitter are logged under its Steam ID), on an exact link only. E6:
+        // with a VPN, the whole inbound game stream arrived this way.
+        let old = v
+            .player_ep
+            .filter(|e| by_endpoint.get(e) == Some(id) && !v.relay_eps.contains(e))
+            .filter(|e| v.state.remote != Some(*e));
+        let owner = new_ep.and_then(|e| by_endpoint.get(&e).copied());
+        let want = counted_player_ep(new_ep, v.player_link, owner, *id);
+        if old != want {
+            if let Some(o) = old {
+                by_endpoint.remove(&o);
+                traffic.remove(&o);
+                store.event(t, "player_stream_unattributed", &format!("{id} {o}"))?;
+            }
+            if let Some(n) = want {
+                by_endpoint.insert(n, *id);
+                store.event(t, "player_stream_attributed", &format!("{id} {n}"))?;
+            }
+        }
+        v.player_ep = new_ep;
     }
     Ok(())
+}
+
+/// Which of a relayed player's own endpoints to count for it: its direct
+/// stream, only when the player's address is known exactly (Steam's report
+/// or a session credential; a timing guess could belong to another player,
+/// the Run 1 attribution bug) and no other peer already owns the endpoint.
+fn counted_player_ep(
+    ep: Option<SocketAddrV4>,
+    link: Option<playerip::Link>,
+    owner: Option<SteamId>,
+    id: SteamId,
+) -> Option<SocketAddrV4> {
+    let ep = ep?;
+    let exact = link.is_some_and(|l| l.source.exact() && l.ip == *ep.ip());
+    (exact && owner.is_none_or(|o| o == id)).then_some(ep)
 }
 
 /// Whether an endpoint has carried both a request-sized send and a
@@ -1528,8 +1576,12 @@ fn log_traffic(
             Some(v) if v.is_relay_endpoint(ep) => Some(Role::of(stun_like(ep, traffic, side))),
             _ => None,
         };
+        let direct = owner
+            .and_then(|id| peers.get(&id))
+            .is_some_and(|v| v.player_ep == Some(*ep) && v.state.remote != Some(*ep));
         let role_str = match (role, owner) {
             (Some(r), _) => r.as_str(),
+            (None, Some(_)) if direct => "player_direct",
             (None, Some(_)) => "peer",
             (None, None) => "game",
         };
@@ -1668,10 +1720,13 @@ fn drain_etw(
                 source: RttSource::EtwStun,
             };
             let id = if counted {
+                // Not a shared relay remote, and not the player's own direct
+                // stream: checks there test another path than the one in use.
                 by_endpoint.get(&m.remote).copied().filter(|id| {
-                    !peers
-                        .get(id)
-                        .is_some_and(|v| v.shared_remote && v.state.remote == Some(m.remote))
+                    !peers.get(id).is_some_and(|v| {
+                        (v.shared_remote && v.state.remote == Some(m.remote))
+                            || (v.player_ep == Some(m.remote) && !v.is_relay_endpoint(&m.remote))
+                    })
                 })
             } else {
                 None
@@ -2364,6 +2419,51 @@ mod tests {
         assert!(!direct_stream(&lan, 31.0, 0.0, false));
         let web = SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 20), 443);
         assert!(!direct_stream(&web, 31.0, 0.0, false));
+    }
+
+    #[test]
+    fn player_stream_counted_only_on_an_exact_link() {
+        use playerip::{Link, Source};
+        let ep = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 9), 61020);
+        let (me, other) = (SteamId(1), SteamId(2));
+        let link = |source| {
+            Some(Link {
+                ip: *ep.ip(),
+                source,
+            })
+        };
+        // E6: a credential-linked VPN exit carries the whole inbound stream.
+        assert_eq!(
+            counted_player_ep(Some(ep), link(Source::Credential), None, me),
+            Some(ep)
+        );
+        assert_eq!(
+            counted_player_ep(Some(ep), link(Source::Steam), Some(me), me),
+            Some(ep)
+        );
+        // A timing guess could be another player's stream (Run 1 bug).
+        assert_eq!(
+            counted_player_ep(Some(ep), link(Source::Direct), None, me),
+            None
+        );
+        assert_eq!(
+            counted_player_ep(Some(ep), link(Source::Wrapper), None, me),
+            None
+        );
+        // Never take an endpoint another peer owns, or one at another address.
+        assert_eq!(
+            counted_player_ep(Some(ep), link(Source::Credential), Some(other), me),
+            None
+        );
+        let elsewhere = Some(Link {
+            ip: Ipv4Addr::new(198, 51, 100, 1),
+            source: Source::Credential,
+        });
+        assert_eq!(counted_player_ep(Some(ep), elsewhere, None, me), None);
+        assert_eq!(
+            counted_player_ep(None, link(Source::Credential), None, me),
+            None
+        );
     }
 
     #[test]
