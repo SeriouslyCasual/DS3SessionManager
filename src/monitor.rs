@@ -2356,12 +2356,12 @@ fn draw(
             Some(NetKind::Satellite) => "a satellite ISP's (located at its ground station)",
             None => "a place the ping rules out",
         };
-        let cap = s.map_or_else(String::new, |s| {
-            format!(
-                "; from the ping, the player is within {:.0} km",
-                geo::max_distance_km(s.min)
-            )
-        });
+        // Above half the Earth's circumference the cap rules nothing out.
+        let cap = s
+            .and_then(|s| geo::useful_distance_cap_km(s.min))
+            .map_or_else(String::new, |km| {
+                format!("; from the ping, the player is within {km:.0} km")
+            });
         out.push_str(&format!(
             "{name}: the address is {what}, so the player's own location is unknown and infl is left out{cap}\n"
         ));

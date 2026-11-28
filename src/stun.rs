@@ -36,6 +36,15 @@
 //! request never reached the 2 s timeout. Newest-first recovers on the very
 //! next reply.
 //!
+//! # Start-up
+//!
+//! The first reply on an endpoint can belong to a request sent before
+//! tracing began. Newest-first then pairs it with the first request it did
+//! see, sent just before, and reads a few ms (live: 1.2, 3.4, 6.7 and 89 ms
+//! on 186-273 ms paths). So each endpoint's first pair is counted but gives
+//! no sample (`skip_first_pair`); from the second check on the queue holds
+//! only requests ds3sm saw, and pairs are sound.
+//!
 //! Its limit: it assumes the RTT is shorter than the check interval (~500
 //! ms). With longer RTTs two checks are in flight at once, a reply gets
 //! paired with the later request (reading too low), and the next reply finds
@@ -60,6 +69,8 @@ pub struct StunConfig {
     pub reply_size: u32,
     /// Requests older than this (nanoseconds) count as lost.
     pub timeout_ns: i128,
+    /// Give no sample for each endpoint's first pair (see "Start-up").
+    pub skip_first_pair: bool,
 }
 
 // `Default` lets callers write `StunConfig::default()` or use struct-update
@@ -71,6 +82,7 @@ impl Default for StunConfig {
             reply_size: 68,
             // Underscores in number literals are just for readability: 2 s.
             timeout_ns: 2_000_000_000,
+            skip_first_pair: true,
         }
     }
 }
@@ -198,6 +210,9 @@ impl StunMatcher {
                 // older in one step.
                 q.drain(..=i);
                 c.matched += 1;
+                if self.cfg.skip_first_pair && c.matched == 1 {
+                    return None;
+                }
                 Some(Matched {
                     remote: d.remote,
                     t_ns: d.t_ns,
@@ -224,6 +239,32 @@ mod tests {
 
     const MS: i128 = 1_000_000;
 
+    /// Most tests check pairing itself, so they keep every pair.
+    fn no_skip() -> StunConfig {
+        StunConfig {
+            skip_first_pair: false,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn first_pair_after_start_gives_no_sample() {
+        // A request sent before tracing (unseen) is answered at 1003 ms, just
+        // after the first request ds3sm saw (1000 ms): newest-first would read
+        // 3 ms. With the default config that pair is counted but dropped; the
+        // reply to the 1000 ms request then finds nothing to pair with, and
+        // the next check pairs correctly.
+        let mut m = StunMatcher::new(StunConfig::default());
+        m.observe(&dg(1000, Direction::Send, 56));
+        assert!(m.observe(&dg(1003, Direction::Recv, 68)).is_none());
+        assert!(m.observe(&dg(1187, Direction::Recv, 68)).is_none());
+        m.observe(&dg(1500, Direction::Send, 56));
+        let r = m.observe(&dg(1687, Direction::Recv, 68)).unwrap();
+        assert!((r.rtt_ms - 187.0).abs() < 1e-9);
+        let c = m.counters(&peer());
+        assert_eq!((c.matched, c.unmatched_replies), (2, 1));
+    }
+
     fn peer() -> SocketAddrV4 {
         SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 7), 27015)
     }
@@ -239,7 +280,7 @@ mod tests {
 
     #[test]
     fn simple_pair() {
-        let mut m = StunMatcher::new(StunConfig::default());
+        let mut m = StunMatcher::new(no_skip());
         assert!(m.observe(&dg(1000, Direction::Send, 56)).is_none());
         let r = m.observe(&dg(1042, Direction::Recv, 68)).unwrap();
         assert!((r.rtt_ms - 42.0).abs() < 1e-9);
@@ -248,7 +289,7 @@ mod tests {
 
     #[test]
     fn other_sizes_ignored() {
-        let mut m = StunMatcher::new(StunConfig::default());
+        let mut m = StunMatcher::new(no_skip());
         m.observe(&dg(0, Direction::Send, 300));
         assert!(m.observe(&dg(10, Direction::Recv, 68)).is_none());
         assert_eq!(m.counters(&peer()).unmatched_replies, 1);
@@ -256,7 +297,7 @@ mod tests {
 
     #[test]
     fn stale_requests_count_as_lost() {
-        let mut m = StunMatcher::new(StunConfig::default());
+        let mut m = StunMatcher::new(no_skip());
         m.observe(&dg(0, Direction::Send, 56));
         m.observe(&dg(5000, Direction::Send, 56));
         let r = m.observe(&dg(5030, Direction::Recv, 68)).unwrap();
@@ -268,7 +309,7 @@ mod tests {
     /// lost. Every later sample must still read ~22 ms, and the loss counts.
     #[test]
     fn one_lost_reply_does_not_shift_later_pairs() {
-        let mut m = StunMatcher::new(StunConfig::default());
+        let mut m = StunMatcher::new(no_skip());
         let mut rtts = Vec::new();
         for k in 0..10 {
             let t = k * 500;
@@ -289,7 +330,7 @@ mod tests {
     /// are in flight; the first reply pairs with the later request.
     #[test]
     fn rtt_beyond_check_interval_reads_low_and_is_visible() {
-        let mut m = StunMatcher::new(StunConfig::default());
+        let mut m = StunMatcher::new(no_skip());
         m.observe(&dg(0, Direction::Send, 56));
         m.observe(&dg(500, Direction::Send, 56));
         let a = m.observe(&dg(600, Direction::Recv, 68)).unwrap(); // reply to t=0
@@ -301,7 +342,7 @@ mod tests {
 
     #[test]
     fn requests_after_the_reply_are_kept() {
-        let mut m = StunMatcher::new(StunConfig::default());
+        let mut m = StunMatcher::new(no_skip());
         m.observe(&dg(0, Direction::Send, 56));
         m.observe(&dg(40, Direction::Send, 56)); // sent after the reply below
         let a = m.observe(&dg(30, Direction::Recv, 68)).unwrap();
@@ -313,7 +354,7 @@ mod tests {
 
     #[test]
     fn endpoints_are_independent() {
-        let mut m = StunMatcher::new(StunConfig::default());
+        let mut m = StunMatcher::new(no_skip());
         let other = SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 1), 1);
         m.observe(&Datagram {
             t_ns: 0,

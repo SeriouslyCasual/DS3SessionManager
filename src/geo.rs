@@ -314,6 +314,17 @@ pub fn max_distance_km(min_rtt_ms: f64) -> f64 {
     min_rtt_ms / 2.0 / 1000.0 * C_KM_S * FIBER_FRACTION
 }
 
+/// Half the Earth's circumference: no two places are farther apart over the
+/// surface.
+pub const HALF_EARTH_KM: f64 = 20_015.0;
+
+/// The ping's distance cap, or `None` when it says nothing (at or above
+/// [`HALF_EARTH_KM`], from about 200 ms on, any place on Earth fits).
+pub fn useful_distance_cap_km(min_rtt_ms: f64) -> Option<f64> {
+    let km = max_distance_km(min_rtt_ms);
+    (km < HALF_EARTH_KM).then_some(km)
+}
+
 /// True for addresses GeoIP can't place: private LAN ranges, loopback,
 /// link-local, carrier-grade NAT, and so on. Your own PCs on the same home
 /// network fall in here.
@@ -496,6 +507,15 @@ mod tests {
         let d = max_distance_km(57.8);
         assert!((5_700.0..5_900.0).contains(&d), "{d}");
         assert!((max_distance_km(fiber_rtt_lower_bound_ms(10_303.0)) - 10_303.0).abs() < 1e-6);
+    }
+
+    /// Brazil session (2026-11-27): a VPN exit at 266.6 ms gave "within
+    /// 27,110 km", more than any distance on Earth, so it's hidden.
+    #[test]
+    fn caps_beyond_half_the_earth_are_hidden() {
+        assert!(useful_distance_cap_km(57.8).is_some());
+        assert!(useful_distance_cap_km(266.6).is_none());
+        assert!(useful_distance_cap_km(fiber_rtt_lower_bound_ms(HALF_EARTH_KM)).is_none());
     }
 
     #[test]
