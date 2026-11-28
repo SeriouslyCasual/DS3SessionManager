@@ -340,9 +340,19 @@ pub fn is_non_public(ip: IpAddr) -> bool {
                 // 100.64.0.0/10: carrier-grade NAT. Check the first 10 bits:
                 // first byte 100, top two bits of the second byte = 01.
                 || (o[0] == 100 && (o[1] & 0xC0) == 64)
+                || is_virtual_lan(v4)
         }
         IpAddr::V6(v6) => v6.is_loopback() || v6.is_unspecified(),
     }
+}
+
+/// Virtual-LAN adapter ranges: 25.0.0.0/8 (LogMeIn Hamachi) and 26.0.0.0/8
+/// (Radmin VPN). Both blocks belong to defence ministries that don't route
+/// them on the internet, so a player "at" such an address is really behind a
+/// virtual adapter: Steam offers it as a local candidate (block bypass test,
+/// 2026-11-27), and GeoIP placed it in London, the registrant's city.
+pub fn is_virtual_lan(ip: Ipv4Addr) -> bool {
+    matches!(ip.octets()[0], 25 | 26)
 }
 
 // ---------------------------------------------------------------------------
@@ -526,6 +536,9 @@ mod tests {
             "127.0.0.1",
             "100.64.1.1",
             "169.254.3.3",
+            // Hamachi and Radmin VPN adapters.
+            "25.16.1.2",
+            "26.5.6.7",
         ] {
             assert!(is_non_public(s.parse().unwrap()), "{s}");
         }
