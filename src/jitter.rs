@@ -59,6 +59,10 @@ const MIN_PERIOD_SAMPLES: usize = 16;
 /// on a single-slot gap under heavy loss, high enough to skip a stray extra
 /// packet or two.
 const SEED_PERCENTILE: f64 = 10.0;
+/// Packets closer together than this are one burst, not two sends: the
+/// game's fastest clock is about 60 Hz (16.7 ms), and back-to-back packets
+/// arrive microseconds apart.
+const BURST_NS: i128 = 1_000_000;
 
 /// Jitter of one endpoint's packets in one direction.
 #[derive(Default, Clone, Debug)]
@@ -105,7 +109,10 @@ impl StreamJitter {
             return;
         };
         // Same tick or out of order (events from different CPUs): skip it.
-        if t_ns <= prev {
+        // A packet right behind the last one is the same send (G3: pairs
+        // about 1 µs apart taught a 0.001 ms period and read jitter as 0):
+        // the burst's first packet stands for it.
+        if t_ns - prev < BURST_NS {
             return;
         }
         self.last_ns = Some(t_ns);
@@ -227,6 +234,25 @@ mod tests {
         feed(&mut j, 85, 0, 400, |i| if i % 2 == 0 { MS } else { -MS });
         assert!(
             (j.jitter_ms().unwrap() - 2.0).abs() < 0.01,
+            "{:?}",
+            j.jitter_ms()
+        );
+    }
+
+    /// G3: packets sent in back-to-back pairs (about 1 µs apart) taught a
+    /// 0.001 ms period and read jitter as 0. The pair counts as one send.
+    #[test]
+    fn back_to_back_pairs_are_one_send() {
+        let mut j = StreamJitter::default();
+        let p = 33 * MS;
+        for i in 0..400i128 {
+            let t = i * p + if i % 2 == 0 { MS } else { -MS };
+            j.observe(25, t);
+            j.observe(25, t + 1_200);
+        }
+        assert!((j.period_ms().unwrap() - 33.0).abs() < 0.01);
+        assert!(
+            (j.jitter_ms().unwrap() - 2.0).abs() < 0.05,
             "{:?}",
             j.jitter_ms()
         );
