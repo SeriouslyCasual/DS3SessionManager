@@ -74,6 +74,8 @@ The program is `target\release\ds3sm.exe`. The build places the required `steam_
    ```powershell
    .\target\release\ds3sm.exe monitor
    ```
+   Always stop it with **Ctrl+C** rather than closing the window: that lets it finish writing the session log (a closed window can leave the last minutes in a separate `-wal` file next to it). It also stops on its own when the game exits.
+
    Add your approximate location to see distances and the fastest-possible ping, for example `--home-lat 51.5 --home-lon -0.1`. If Steam switches a bad connection to its TCP fallback, the monitor keeps measuring it (turn this off with `--no-tcp`).
 
 ### Reading the table

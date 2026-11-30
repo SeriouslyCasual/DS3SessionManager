@@ -254,6 +254,8 @@ const VPN_ASNS: &[u32] = &[
     147049, // PacketHub
     209854, // Cyberzone S.A. (Surfshark), E6
     62240,  // Clouvider (hosting used for VPN exits), E6
+    203020, // HostRoyale (Surfshark Marseille exit), Middle East session
+    11831,  // eSecureData (ZoogVPN Vancouver exit), Russia and Middle East sessions
 ];
 const CLOUD_ASNS: &[u32] = &[
     137263, // NetEase Hong Kong (UU accelerator), Run 1b
@@ -489,6 +491,14 @@ mod tests {
         );
         // E6: the three Surfshark exits, of which only Datacamp was known.
         assert_eq!(net_kind(209854, Some("Cyberzone S.A.")), Some(NetKind::Vpn));
+        // Middle East session: the Surfshark Marseille and ZoogVPN Vancouver exits.
+        assert_eq!(
+            net_kind(203020, Some("HostRoyale Technologies Pvt Ltd")),
+            Some(NetKind::Vpn)
+        );
+        assert_eq!(net_kind(11831, Some("eSecureData")), Some(NetKind::Vpn));
+        // A mobile carrier stays a home connection.
+        assert_eq!(net_kind(39891, Some("Saudi Telecom Company JSC")), None);
         assert_eq!(
             net_kind(62240, Some("Clouvider Limited")),
             Some(NetKind::Vpn)
