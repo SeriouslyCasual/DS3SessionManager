@@ -28,7 +28,7 @@ DS3SessionManager is a free Windows tool that runs alongside Dark Souls III. For
 ## Is it safe to use?
 
 - The monitor is **read-only**. It never modifies the game. It asks your Steam client which players you're connected to, and it reads Windows' own network statistics to time packets.
-- To place relayed players and measure ping exactly, it also reads a little connection information from network packets, using Windows Packet Monitor (`pktmon`, built into Windows): the header a Steam relay server adds (which says which player the packet is from), and the IDs inside Steam's connection checks. It never reads the game's own data. While the monitor runs, it starts Packet Monitor with a UDP-only filter and short packet copies kept in memory, and stops it when you quit (if you already had Packet Monitor running, it leaves yours alone). Turn this off with `--no-relay-header`.
+- To place relayed players and measure ping exactly, it also reads a little connection information from network packets, using Windows Packet Monitor (`pktmon`, built into Windows): the header a Steam relay server adds, and the IDs inside Steam's connection checks. It never reads the game's own data. While the monitor runs, it starts Packet Monitor with a UDP-only filter and short packet copies kept in memory, and stops it when you quit (if you already had Packet Monitor running, it leaves yours alone). Turn this off with `--no-relay-header`.
 - It doesn't inject anything into the game and doesn't change game files or memory.
 - Any future feature that does more will be **off by default**, clearly labelled, and only released after thorough testing.
 
@@ -90,7 +90,7 @@ The program is `target\release\ds3sm.exe`. The build places the required `steam_
 | `jit` | Jitter of the game data arriving from that player (ms, RFC 3550). The other player's game sends a packet about 12 times a second; this shows how unevenly they arrive. Well below 1 ms on a home network, a few ms through a relay. It's updated with every packet, so it reacts much faster than the ping columns. |
 | `nrep%` | Share of Steam's connection checks that got no reply: a loss estimate |
 | `pps_in` / `pps_out` | Packets per second to and from that player (all relay connections included) |
-| `player` | The player's own rough location: country and province/state (e.g. `CA-BC`). For a relayed player, Steam only gives the relay's address, so ds3sm finds the player's own address from their traffic (see below). `-` until it has. Tags: `vpn` = a listed VPN network; `dc/vpn` = a datacenter (a VPN on rented servers, a cloud server or a gaming accelerator); `sat` = a satellite ISP. For these the place shown is the network's, not the player's. Two more tags come from ds3sm's own measurements and mean *likely*, not certain: `shared` = this exact address has carried two or more different players (a VPN exit, or a mobile carrier's or household's shared address); `infl+` = on a direct path, the lowest ping is more than 3 times and 40 ms above the fastest possible for that distance (a VPN exit far from the player, or a long detour). No tag: none of these apply, most likely a home connection. |
+| `player` | The player's own rough location: country and province/state (e.g. `CA-BC`). For a relayed player this can take a little while (see below). `-` until it is known. Tags: `vpn` = a listed VPN network; `dc/vpn` = a datacenter (a VPN on rented servers, a cloud server or a gaming accelerator); `sat` = a satellite ISP. For these the place shown is the network's, not the player's. Two more tags come from ds3sm's own measurements and mean *likely*, not certain: `shared` = this exact address has carried two or more different players (a VPN exit, or a mobile carrier's or household's shared address); `infl+` = on a direct path, the lowest ping is more than 3 times and 40 ms above the fastest possible for that distance (a VPN exit far from the player, or a long detour). No tag: none of these apply, most likely a home connection. |
 | `relay_loc` | The Steam relay in use: its site code and city (e.g. `sea Seattle`). `-` for a direct connection. |
 | `km` | Estimated distance to the player (needs `--home-lat`/`--home-lon`). |
 | `bound` | Fastest physically possible ping for that distance |
@@ -98,11 +98,11 @@ The program is `target\release\ds3sm.exe`. The build places the required `steam_
 
 `-` means "not available for this connection". The tool never guesses.
 
-For a relayed player, a **Relay for …** section below the table lists each relay connection: its role, the relay site, packets per second, data sent and received, and an estimate of the game data with the relay's own headers removed. Its `player address` line says whether the player's own address has been found, and how:
+For a relayed player, a **Relay for …** section below the table lists each relay connection: its role, the relay site, packets per second, data sent and received, and an estimate of the game data with the relay's own headers removed. Its `player address` line says whether the player's rough location could be worked out, and how sure the match is:
 
-- **reported by Steam**: the player was on a direct connection at some point, so Steam gave their address.
-- **the player's own checks for this session (exact)**: often only *your* traffic goes through the relay, while the other player's game sends straight to your PC, together with Steam's connection checks. Those checks carry the same session ID as the checks on the relay connection Steam reports for that player, so the address is matched to the right player exactly.
-- **the relay header** or **direct inbound stream (timing)**: for players whose packets only arrive through a relay, the relay's header names the player, but nothing ties it to a session. ds3sm then matches by timing: the address appears a few seconds before Steam reports that player's relay connection. It only links when exactly one player fits, and waits about 25 seconds before deciding. An exact match always replaces a timing match.
+- **reported by Steam**: Steam itself reported it.
+- **the player's own checks for this session (exact)**: matched to the right player exactly, by the session ID in Steam's connection checks.
+- **the relay header** or **direct inbound stream (timing)**: matched by timing. ds3sm only links when exactly one player fits, and waits about 25 seconds before deciding. An exact match always replaces a timing match.
 
 The address is used only to look up the player's rough location; it's never shown.
 
