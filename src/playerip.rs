@@ -2,8 +2,8 @@
 //!
 //! In E2 mode Steam reports a Valve relay as the remote, but the player's own
 //! address still reaches this PC (online capture, 2026-11-15):
-//! - **direct stream** (most relayed sessions): Steam's IP sharing is
-//!   one-sided. The player already knows this PC's address and sends its game
+//! - **direct stream** (most relayed sessions): the session is
+//!   one-sided: the player already knows this PC's address and sends its game
 //!   stream, and its connectivity checks, straight here, while this PC must
 //!   send through the relay. ETW sees the stream (addresses and timing only).
 //! - **relay header**: otherwise the player's packets arrive wrapped by a

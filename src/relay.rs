@@ -324,7 +324,7 @@ pub fn pattern(
         })
 }
 
-/// The standard STUN server port (RFC 8489). The relay hosts also run a
+/// The standard STUN server port (RFC 3489/8489). The relay hosts also run a
 /// STUN server there, which Steam queries for its own NAT discovery even on
 /// direct sessions (seen in the relay-detection test 1: a 20-byte request
 /// and 56-byte reply now and then). That's not the session's traffic.

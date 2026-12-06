@@ -3,12 +3,16 @@
 //! # The networking idea
 //!
 //! Players behind home routers (NATs) can't simply connect to each other.
-//! Steam uses ICE (RFC 8445): it repeatedly sends small **STUN** "binding
-//! request" packets and receives "binding response" packets (E2 showed
-//! Steam uses the classic RFC 3489 format, one check about every 500 ms). These
-//! connectivity checks keep running for the whole session to keep the NAT's
-//! port mapping open. So the game constantly produces request/response
-//! pairs for free: time from request to response is one RTT sample.
+//! Steam's legacy P2P interface repeatedly sends small **STUN** "binding
+//! request" packets and receives "binding response" packets, in the classic
+//! RFC 3489 format (no magic cookie, a 128-bit transaction ID), one check
+//! about every 487 ms (median; 464–515 ms). These connectivity checks keep
+//! running for the whole session to keep the NAT's port mapping open. So the
+//! game constantly produces request/response pairs for free: time from
+//! request to response is one RTT sample.
+//!
+//! This module is the size-based fallback. Exact pairing by transaction ID,
+//! from packet bytes, lives in `pktcap.rs`.
 //!
 //! The catch: kernel ETW reports a packet's **size, endpoints and time**,
 //! but not its contents. The STUN header can't be read to confirm a packet
@@ -32,7 +36,7 @@
 //! 2026-11-14) fails badly after a single lost reply. The unanswered request
 //! stays at the front of the queue, so every later reply is paired with the
 //! request sent one check *earlier*: a relayed 22 ms RTT read as ~515 ms for
-//! the rest of the session, because at one check per 500 ms the stale
+//! the rest of the session, because at one check per ~487 ms the stale
 //! request never reached the 2 s timeout. Newest-first recovers on the very
 //! next reply.
 //!
@@ -45,7 +49,7 @@
 //! no sample (`skip_first_pair`); from the second check on the queue holds
 //! only requests ds3sm saw, and pairs are sound.
 //!
-//! Its limit: it assumes the RTT is shorter than the check interval (~500
+//! Its limit: it assumes the RTT is shorter than the check interval (~487
 //! ms). With longer RTTs two checks are in flight at once, a reply gets
 //! paired with the later request (reading too low), and the next reply finds
 //! nothing to pair with. RTTs that long are far outside playable DS3

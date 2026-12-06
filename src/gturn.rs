@@ -78,7 +78,7 @@ pub type Cred = [u8; CRED_LEN];
 
 /// Steam's connectivity checks (the 56-byte requests and 68-byte answers)
 /// carry a 32-byte USERNAME: the **receiver's** 16-byte credential followed
-/// by the **sender's**, as in ICE (RFC 8445, without the colon). This PC uses
+/// by the **sender's**, ICE-style (cf. RFC 8445, without the colon). This PC uses
 /// a different credential for each player's session, and the same one on
 /// every path of that session: in its checks through the relay (echoed in
 /// the relay's answers) and in the player's own checks sent straight here.
