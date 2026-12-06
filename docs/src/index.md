@@ -39,7 +39,7 @@ Controlled experiments then test the accuracy of these measurements, compare dir
 | Phase | Status |
 |---|---|
 | Literature review, Steam P2P architecture, existing tools | ✅ Complete |
-| Measurement prototype | 🔨 In progress |
-| Experiments and analysis | 📋 Planned |
+| Measurement prototype | ✅ Complete |
+| Experiments and analysis | ✅ Complete (write-ups for E4–E8 to follow) |
 
 The measurement tool itself is open source: [github.com/SeriouslyCasual/DS3SessionManager](https://github.com/SeriouslyCasual/DS3SessionManager).

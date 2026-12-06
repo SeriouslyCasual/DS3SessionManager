@@ -36,7 +36,7 @@ This page summarises the first project phase: the literature review, the Steam p
 
 ### 1.5 Protocols and metric definitions
 
-- Peers behind NATs find a working path with **ICE** [RFC 8445], which uses **STUN** [RFC 8489] binding requests as connectivity checks. Those checks keep running during the session to hold NAT mappings open.
+- Peers behind NATs find a working path with **ICE** [RFC 8445], which uses **STUN** [RFC 8489] binding requests as connectivity checks. Those checks keep running during the session to hold NAT mappings open. Result (E2): Steam's checks are classic RFC 3489 STUN (no magic cookie, 128-bit transaction ID), not RFC 8489.
 - Jitter definitions come from RTP [RFC 3550] and the IETF delay-variation guidance [RFC 5481]. RTT smoothing follows TCP [RFC 6298].
 
 **Takeaway.** Ongoing STUN checks are a free source of request/response timing that needs no cooperation from the game. That is the basis of this project's RTT measurement.
@@ -56,7 +56,7 @@ The literature search found no published measurement study of Steam P2P connecti
 | Addressing | By Steam ID | By Steam ID / identity |
 | Path | Direct UDP after NAT traversal; relay fallback | Normally over the Steam Datagram Relay (SDR) |
 | What a tool can see | Session active/connecting, **relay flag**, **remote IP and port**, send-queue depth (`GetP2PSessionState`) | Ping and connection quality reported directly; **IP usually hidden** under SDR |
-| Used by | **Dark Souls III** (evidence from prior tools; *open* until E1) | Likely Elden Ring (inference, not confirmed) |
+| Used by | **Dark Souls III** (confirmed in E1) | Likely Elden Ring (inference, not confirmed) |
 
 Sources: Valve's ISteamNetworking, ISteamNetworkingMessages and SDR documentation; Valve's GameNetworkingSockets.
 
@@ -86,7 +86,7 @@ Valve's relays are application-level forwarding nodes chosen by Steam, not by In
 | Precise send and receive timing and sizes of every UDP packet the game sends (Windows kernel ETW) | The peer's real physical location (only database estimates) |
 | Packet rates and receive gaps | Loss in the peer-to-local direction, beyond what the STUN checks reveal |
 
-**Open (E1):** whether a second process still sees DS3's sessions, the exact byte order of fields, the current STUN packet sizes, and how often sessions are relayed.
+Answered in [E1](../experiments/e1.md): yes; host byte order; 56/68 bytes; on a LAN, sessions stayed direct unless a firewall blocked the direct path.
 
 ---
 
@@ -109,7 +109,7 @@ Valve's relays are application-level forwarding nodes chosen by Steam, not by In
 **Limitations this project addresses**
 - **Accuracy unknown.** The size heuristic has never been validated (addressed by experiment E2).
 - **Privacy.** Every peer IP is sent to a third-party web service; this project uses an offline database instead.
-- **Fragile.** Hard-coded addresses break when the game updates; this project uses pattern (AOB) scans.
+- **Fragile.** Hard-coded addresses break when the game updates; a game-memory feature, if one is ever added, would use pattern (AOB) scans; the current tool does not read game memory.
 - **Intrusive control.** Leaving a session works by injecting code into the game process.
 - **No licence file.** The code is all rights reserved, so its techniques are reimplemented from public documentation and the tool is cited as prior art. No code is reused.
 
@@ -142,7 +142,7 @@ Valve's relays are application-level forwarding nodes chosen by Steam, not by In
 - H. V. Madhyastha et al., "iPlane: An information plane for distributed services," *Proc. USENIX OSDI*, 2006, pp. 367–380.
 - A. Singla, B. Chandrasekaran, P. B. Godfrey and B. Maggs, "The Internet at the speed of light," *Proc. ACM HotNets*, 2014. doi:10.1145/2670518.2673876
 - J. T. Tariono et al., "Enhancing cross-regional multiplayer gaming: Implementing client-side prediction to reduce network latency," *Procedia Computer Science*, vol. 269, pp. 474–484, 2025. doi:10.1016/j.procs.2025.08.300
-- IETF RFC 3550 (RTP), RFC 5481 (delay variation), RFC 6298 (RTT estimation), RFC 8445 (ICE), RFC 8489 (STUN).
+- IETF RFC 3550 (RTP), RFC 5481 (delay variation), RFC 6298 (RTT estimation), RFC 3489 (classic STUN), RFC 8445 (ICE), RFC 8489 (STUN).
 - Valve Corporation, Steamworks documentation: ISteamNetworking; ISteamNetworkingMessages; Steam Datagram Relay; GameNetworkingSockets (GitHub).
 - W. Tremblay, DS3ConnectionInfo (GitHub, release V4.5, 2023); SteamP2PInfo (GitHub, release V1.2.0, 2024).
 - TLeonardUK, ds3os: Dark Souls III Open Server (GitHub).
