@@ -32,11 +32,11 @@
 mod anon; // anonymization helpers for exported data
 mod geo; // distance, speed-of-light bound, GeoIP lookups
 mod geocmp; // `geo-compare`: two GeoIP databases side by side
-mod gturn; // the relay wrapper's header (names a relayed player's address)
+mod gturn; // the relay wrapper's header and connectivity-check credentials
 mod jitter; // RFC 3550 jitter on a peer's periodic packet stream
 mod model; // shared data types (SteamId, P2PState, ...)
 mod netclass; // VPN and datacenter lists, shared exits, inflated ping
-mod playerip; // links relayed players to their own public addresses
+mod playerip; // links relayed sessions to the address used for location
 mod relay; // detects relayed sessions and which relay endpoints carry them
 mod stats; // rolling median / p95 / jitter
 mod store; // SQLite logging and CSV export
@@ -134,11 +134,10 @@ pub struct MonitorArgs {
     /// RTT, jitter and resends from it, marked `tcp` (validated in E3-T5).
     #[arg(long)]
     pub no_tcp: bool,
-    /// Don't read relay wrapper headers. By default ds3sm reads, from
-    /// packets sent by a Steam relay only, the header that names the relayed
-    /// player's address (never the game data), to place that player. Uses
-    /// Windows' built-in packet capture; paused automatically under heavy
-    /// traffic.
+    /// Don't read Steam relay headers. By default ds3sm reads the header of
+    /// packets from a Steam relay (never the game data) to show a relayed
+    /// player's country and province/state. Uses Windows' built-in packet
+    /// capture; paused automatically under heavy traffic.
     #[arg(long)]
     pub no_relay_header: bool,
     /// Free-text label stored with the run (e.g. what you were testing).
@@ -278,7 +277,7 @@ fn main() -> Result<()> {
             let home = home_lat
                 .zip(home_lon)
                 .map(|(lat, lon)| geo::LatLon { lat, lon });
-            geocmp::run(&db, &a, &b, home, cfg!(feature = "dev"))
+            geocmp::run(&db, &a, &b, home)
         }
         #[cfg(windows)]
         Cmd::Probe { geo, asn } => monitor::probe(&geo, &asn),

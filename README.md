@@ -98,11 +98,11 @@ The program is `target\release\ds3sm.exe`. The build places the required `steam_
 
 `-` means "not available for this connection". The tool never guesses.
 
-For a relayed player, a **Relay for …** section below the table lists each relay connection: its role, the relay site, packets per second, data sent and received, and an estimate of the game data with the relay's own headers removed. Its `player address` line says whether the player's rough location could be worked out, and how sure the match is:
+For a relayed player, a **Relay for …** section below the table lists each relay connection: its role, the relay site, packets per second, data sent and received, and an estimate of the game data with the relay's own headers removed. Its `player location` line says whether the player's rough location could be worked out, and how sure the match is:
 
 - **reported by Steam**: Steam itself reported it.
-- **the player's own checks for this session (exact)**: matched to the right player exactly, by the session ID in Steam's connection checks.
-- **the relay header** or **direct inbound stream (timing)**: matched by timing. ds3sm only links when exactly one player fits, and waits about 25 seconds before deciding. An exact match always replaces a timing match.
+- **by session ID (exact)**: matched to the right player exactly, by the session ID in Steam's connection checks.
+- **the relay header (timing)** or **by stream timing**: matched by timing. ds3sm only links when exactly one player fits, and waits about 25 seconds before deciding. An exact match always replaces a timing match.
 
 The address is used only to look up the player's rough location; it's never shown.
 
@@ -120,7 +120,7 @@ Steam doesn't always say when it relays a connection, so ds3sm treats a player a
 | No players listed | You need to be in a multiplayer session (summoned, summoning or invaded). |
 | Ping column empty | Run `probe` and include its output when you report the issue. |
 | `relay header reading: paused (heavy traffic)` | Your PC is receiving a lot of data (a download, say). Reading relay headers pauses to keep the cost low and tries again 30 seconds later. |
-| `relay header reading: off` with a note at startup | Windows Packet Monitor couldn't start (it needs Windows 10 version 2004 or later and an administrator terminal). Everything else works; relayed players are then placed from their direct stream only, and very high pings can read too low. Run `ds3sm relay-header-test` to check it. |
+| `relay header reading: off` with a note at startup | Windows Packet Monitor couldn't start (it needs Windows 10 version 2004 or later and an administrator terminal). Everything else works; fewer relayed players can then be placed, and very high pings can read too low. Run `ds3sm relay-header-test` to check it. |
 | Packet Monitor still running after ds3sm was closed forcibly | Run `pktmon stop` and `pktmon filter remove` in an administrator terminal. |
 
 ## Credits

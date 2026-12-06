@@ -1,36 +1,26 @@
-//! Which public address belongs to which relayed player.
+//! Links each relayed session to the address used for that player's location
+//! lookup.
 //!
-//! In E2 mode Steam reports a Valve relay as the remote, but the player's own
-//! address still reaches this PC (online capture, 2026-11-15):
-//! - **direct stream** (most relayed sessions): the session is
-//!   one-sided: the player already knows this PC's address and sends its game
-//!   stream, and its connectivity checks, straight here, while this PC must
-//!   send through the relay. ETW sees the stream (addresses and timing only).
-//! - **relay header**: otherwise the player's packets arrive wrapped by a
-//!   nearby relay, whose header names the player's address (`gturn.rs`).
+//! Inputs: relay-episode starts and Steam's reported remotes, connectivity-
+//! check credentials (`gturn::check_username`), and sightings ([`Sighting`])
+//! of new endpoints from ETW timing or Steam's relay headers (`gturn.rs`).
+//! Output: at most one [`Link`] per Steam ID. Sightings carry no Steam ID.
+//! Links are made in this order, the first two exact:
+//! 1. **Steam's own report**: a public, non-relay remote.
+//! 2. **Session credential**: an endpoint whose checks carry the credential
+//!    seen in the relay's answers on that player's reported endpoint (same
+//!    credential, same session). Of the two exact sources, the one seen most
+//!    recently wins.
+//! 3. **Timing** (fallback): a sighting within a few seconds of a relay
+//!    episode start. Conservative: a sighting is linked only when exactly one
+//!    unlinked player started an episode in the window around it
+//!    ([`BEFORE_NS`], [`AFTER_NS`]) **and** that start matches exactly one
+//!    unlinked address, judged once the sighting is [`SETTLE_NS`] old,
+//!    repeated to a fixpoint (elimination). An exact link always replaces a
+//!    timing link.
 //!
-//! Neither a stream nor a header carries a Steam ID. Links are made in this
-//! order, the first two exact:
-//! 1. **Steam's own report**: the public, non-relay address Steam gives for a
-//!    player (while direct, or in E1 mode).
-//! 2. **Session credential** (`gturn::check_username`): this PC's ICE
-//!    credential for a session appears in the relay's answers on the
-//!    endpoint Steam reports for that player, and in the checks the player
-//!    sends straight here. Same credential, same session, so the address that
-//!    sent those checks is that player's. Of the two exact sources, the one
-//!    seen most recently wins.
-//! 3. **Timing** (fallback, mainly for players whose packets only arrive
-//!    wrapped, whose checks use other credentials): a sighting appears
-//!    within a few seconds of a relayed player's relay episode starting.
-//!    Conservative: a sighting is linked only when exactly one unlinked
-//!    player started an episode in the window around it ([`BEFORE_NS`],
-//!    [`AFTER_NS`]) **and** that start
-//!    matches exactly one unlinked address, judged once the sighting is
-//!    [`SETTLE_NS`] old, repeated to a fixpoint (elimination). An exact link
-//!    always replaces a timing link.
-//!
-//! The public build uses a link only for the player's region and distance;
-//! the address itself is shown only in the developer build.
+//! A link is used only for the player's country, province/state and
+//! distance; the address itself is never shown.
 
 use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddrV4};
@@ -39,8 +29,8 @@ use crate::gturn::Cred;
 use crate::model::SteamId;
 
 /// How far a sighting may come before / after a relay episode start. In the
-/// Run 1b capture the player's stream or first wrapped packet always came
-/// *before* Steam reported the relay episode, by 2.4–5.5 s (the most for a
+/// Run 1b capture the sighting always came *before* Steam reported the relay
+/// episode, by 2.4–5.5 s (the most for a
 /// VPN player with a 510 ms ping); Steam is polled every 0.5 s.
 pub const BEFORE_NS: i128 = 8_000_000_000;
 pub const AFTER_NS: i128 = 3_000_000_000;
@@ -57,15 +47,15 @@ fn fits(start: i128, seen: i128) -> bool {
 /// How long starts, sightings and credentials are kept.
 const HISTORY_NS: i128 = 15 * 60 * 1_000_000_000;
 
-/// Where a player's address came from.
+/// Which input a link came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Source {
-    /// Steam's own reported remote (direct path or E1-mode relay).
+    /// Steam's own reported remote (a public, non-relay address).
     Steam,
-    /// The player's own connectivity checks, naming this PC's credential for
-    /// the player's session (exact).
+    /// Connectivity checks naming this PC's credential for the player's
+    /// session (exact).
     Credential,
-    /// An inbound-only game stream from the player's address (timing).
+    /// An inbound-only stream at game rate (timing).
     Direct,
     /// The `0x0012` attribute of a relay's data indication (timing).
     Wrapper,
@@ -95,7 +85,7 @@ pub struct Sighting {
     pub source: Source,
 }
 
-/// A player's address, and how it was found (`source.exact()` tells whether
+/// A player's linked address and its source (`source.exact()` tells whether
 /// timing was involved).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Link {
@@ -124,9 +114,9 @@ pub struct Matcher {
 }
 
 impl Matcher {
-    /// The player's session ended (Steam no longer lists it). Its link (the
-    /// player's address) is kept, but endpoints seen so far stop counting as
-    /// the player's direct stream: E6 Run 2 counted the previous session's
+    /// The player's session ended (Steam no longer lists it). Its link is
+    /// kept, but endpoints seen so far stop counting for the player: E6
+    /// Run 2 counted the previous session's
     /// VPN exit for 2 s after a re-summon through another exit.
     pub fn session_ended(&mut self, id: SteamId, t_ns: i128) {
         self.ended.insert(id, t_ns);
@@ -160,7 +150,7 @@ impl Matcher {
         }
     }
 
-    /// A check naming this PC's credential `cred` arrived straight from `ep`.
+    /// A check naming this PC's credential `cred` arrived from `ep`.
     /// Returns `true` the first time this endpoint is seen with it.
     pub fn player_credential(&mut self, ep: SocketAddrV4, cred: Cred, t_ns: i128) -> bool {
         let new = self.cred_ep.get(&cred).is_none_or(|(e, _)| *e != ep);
@@ -188,8 +178,8 @@ impl Matcher {
         self.links.get(&id).copied()
     }
 
-    /// The endpoint a linked player's own packets arrive from (for its rates
-    /// and jitter): the one sending its checks, else its newest direct stream.
+    /// The endpoint counted for a linked player's rates and jitter: the one
+    /// carrying its credential, else its newest direct sighting.
     pub fn direct_endpoint(&self, id: SteamId) -> Option<SocketAddrV4> {
         let ip = self.links.get(&id)?.ip;
         let since = self.ended.get(&id).copied().unwrap_or(i128::MIN);
@@ -342,7 +332,7 @@ mod tests {
         see(&mut m, 20, 16597, 99, Source::Direct);
         m.resolve(130 * S);
         assert_eq!(m.direct_endpoint(SteamId(1)), Some(ep(20, 16597)));
-        // The session ends; the player's address is still known...
+        // The session ends; the link is kept...
         m.session_ended(SteamId(1), 200 * S);
         assert_eq!(m.link(SteamId(1)).map(|l| l.ip), Some(ip(20)));
         // ...but the old stream no longer counts for the next session.
@@ -468,7 +458,7 @@ mod tests {
         see(&mut m, 20, 1, 100, Source::Direct);
         m.resolve(125 * S);
         assert_eq!(m.link(SteamId(1)).map(|l| l.source), Some(Source::Direct));
-        // Steam reports the player's address while direct.
+        // Steam reports a public, non-relay remote.
         m.steam_reported(SteamId(1), ip(40), 200 * S);
         assert_eq!(m.resolve(200 * S).len(), 1);
         assert_eq!(m.link(SteamId(1)).map(|l| l.ip), Some(ip(40)));

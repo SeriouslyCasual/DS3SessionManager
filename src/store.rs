@@ -27,8 +27,8 @@
 //! | `traffic`   | endpoint every 5 s (rates, gaps, jitter)       |
 //! | `tcp_seg`   | steam.exe TCP segment to a peer (TCP fallback) |
 //! | `tcp_estats`| TCP fallback connection stats per poll (TCP fallback)|
-//! | `player_seen`| new address that may be a relayed player's (`playerip.rs`)|
-//! | `player_link`| player linked to its own address, and how       |
+//! | `player_seen`| sighting for the location lookup (`playerip.rs`)|
+//! | `player_link`| player's link for the location lookup, and its source|
 //!
 //! `player_seen` and `player_link` hold other players' addresses and are
 //! never exported.
@@ -199,7 +199,7 @@ pub struct GeoRow<'a> {
 }
 
 /// Whose location a `geo` row describes. A relayed peer can have both: the
-/// player's (when Steam reveals their address) and the relay server's.
+/// player's and the relay server's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GeoSubject {
     Peer,
@@ -433,8 +433,8 @@ impl Store {
         Ok(())
     }
 
-    /// A new address that may be a relayed player's (`playerip.rs`);
-    /// `t_ns` is when its first packet arrived.
+    /// A sighting for the location lookup (`playerip.rs`); `t_ns` is when
+    /// its first packet arrived.
     pub fn insert_player_seen(
         &self,
         t_ns: i128,
@@ -448,7 +448,7 @@ impl Store {
         Ok(())
     }
 
-    /// A player linked to its own address (`playerip.rs`).
+    /// A player's link for the location lookup (`playerip.rs`).
     pub fn insert_player_link(
         &self,
         t_ns: i128,

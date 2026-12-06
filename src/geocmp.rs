@@ -10,8 +10,8 @@
 //!
 //! Only players' own addresses are compared: relay addresses and private LAN
 //! addresses are skipped. Players are shown as pseudonyms (salted with a
-//! random value per invocation), and their addresses only in the developer
-//! build.
+//! random value per invocation) with country and province/state only; their
+//! addresses are never printed.
 
 use crate::anon;
 use crate::geo::{self, GeoDb, GeoInfo, LatLon};
@@ -46,7 +46,6 @@ pub fn player_addresses(conn: &Connection) -> Result<Vec<(u64, Ipv4Addr)>> {
 /// One row of the comparison.
 pub struct Row {
     pub steam_id: u64,
-    pub ip: Ipv4Addr,
     pub a: Option<GeoInfo>,
     pub b: Option<GeoInfo>,
 }
@@ -61,7 +60,7 @@ fn dist(home: Option<LatLon>, g: Option<&GeoInfo>) -> Option<f64> {
     Some(geo::great_circle_km(home?, g?.location?))
 }
 
-pub fn run(db: &Path, a: &Path, b: &Path, home: Option<LatLon>, show_ips: bool) -> Result<()> {
+pub fn run(db: &Path, a: &Path, b: &Path, home: Option<LatLon>) -> Result<()> {
     let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .with_context(|| format!("opening run database {}", db.display()))?;
     let (da, dbb) = (GeoDb::open(a)?, GeoDb::open(b)?);
@@ -69,7 +68,6 @@ pub fn run(db: &Path, a: &Path, b: &Path, home: Option<LatLon>, show_ips: bool) 
         .into_iter()
         .map(|(steam_id, ip)| Row {
             steam_id,
-            ip,
             a: da.lookup(IpAddr::V4(ip)),
             b: dbb.lookup(IpAddr::V4(ip)),
         })
@@ -82,39 +80,20 @@ pub fn run(db: &Path, a: &Path, b: &Path, home: Option<LatLon>, show_ips: bool) 
     };
     println!("A = {}\nB = {}\n", fname(a), fname(b));
     println!(
-        "{:<12} {}{:<24} {:<24} {:>8} {:>7} {:>8} {:>8}",
-        "player",
-        if show_ips {
-            format!("{:<15} ", "ip")
-        } else {
-            String::new()
-        },
-        "A place",
-        "B place",
-        "A-B km",
-        "B rad",
-        "A km",
-        "B km"
+        "{:<12} {:<24} {:<24} {:>8} {:>7} {:>8} {:>8}",
+        "player", "A place", "B place", "A-B km", "B rad", "A km", "B km"
     );
     let mut diffs = Vec::new();
     for r in &rows {
-        let place = |g: &Option<GeoInfo>| {
-            g.as_ref()
-                .map_or_else(|| "-".into(), |g| geo::place_label(g, show_ips))
-        };
+        let place = |g: &Option<GeoInfo>| g.as_ref().map_or_else(|| "-".into(), geo::place_label);
         let f0 = |x: Option<f64>| x.map_or_else(|| "-".into(), |v| format!("{v:.0}"));
         let d = r.disagreement_km();
         if let Some(d) = d {
             diffs.push(d);
         }
         println!(
-            "{:<12} {}{:<24} {:<24} {:>8} {:>7} {:>8} {:>8}",
+            "{:<12} {:<24} {:<24} {:>8} {:>7} {:>8} {:>8}",
             name(r),
-            if show_ips {
-                format!("{:<15} ", r.ip)
-            } else {
-                String::new()
-            },
             place(&r.a),
             place(&r.b),
             f0(d),

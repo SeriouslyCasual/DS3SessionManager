@@ -71,7 +71,8 @@ pub fn fiber_rtt_lower_bound_ms(distance_km: f64) -> f64 {
 pub struct GeoInfo {
     /// ISO country code, e.g. "CA".
     pub country: Option<String>,
-    /// City name in English.
+    /// City name in English. Used only for Valve relay places; a player's
+    /// city is never shown or stored.
     pub city: Option<String>,
     /// First-level region (province or state): its ISO 3166-2 code if the
     /// database has one (GeoLite2 does), else its English name (DB-IP Lite).
@@ -165,21 +166,15 @@ impl AsnDb {
     }
 }
 
-/// A short place label: `CA-BC`, or with `precise` (developer build)
-/// `CA-BC Victoria`. Missing parts are left out; `?` if nothing is known.
-pub fn place_label(g: &GeoInfo, precise: bool) -> String {
+/// A short place label: country and province/state, e.g. `CA-BC`. Missing
+/// parts are left out; `?` if nothing is known.
+pub fn place_label(g: &GeoInfo) -> String {
     let mut s = g.country.clone().unwrap_or_default();
     if let Some(r) = &g.region {
         if !s.is_empty() {
             s.push('-');
         }
         s.push_str(r);
-    }
-    if precise && let Some(c) = &g.city {
-        if !s.is_empty() {
-            s.push(' ');
-        }
-        s.push_str(c);
     }
     if s.is_empty() { "?".into() } else { s }
 }
@@ -408,9 +403,8 @@ mod tests {
     #[test]
     fn place_labels() {
         let g = info("CA", Some("BC"), Some("Victoria"));
-        assert_eq!(place_label(&g, false), "CA-BC");
-        assert_eq!(place_label(&g, true), "CA-BC Victoria");
-        assert_eq!(place_label(&info("US", None, None), true), "US");
+        assert_eq!(place_label(&g), "CA-BC");
+        assert_eq!(place_label(&info("US", None, None)), "US");
         let empty = GeoInfo {
             country: None,
             city: None,
@@ -418,7 +412,7 @@ mod tests {
             location: None,
             accuracy_km: None,
         };
-        assert_eq!(place_label(&empty, false), "?");
+        assert_eq!(place_label(&empty), "?");
     }
 
     #[test]

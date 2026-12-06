@@ -9,7 +9,7 @@
 //!
 //! | mode | Steam's relay flag | Steam's remote address | where the packets go |
 //! |------|--------------------|------------------------|----------------------|
-//! | E1   | **yes**            | the player's own public IP (no packets go there) | one relay endpoint, never named |
+//! | E1   | **yes**            | a public, non-relay address (no packets go there) | one relay endpoint, never named |
 //! | E2   | **no**             | a relay endpoint       | that endpoint carries our sends and the STUN replies; the player's traffic arrives **wrapped from another relay endpoint**, on the same relay host or a different one |
 //!
 //! The E2 layout fits two relay allocations, one per player: we send

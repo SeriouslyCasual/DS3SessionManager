@@ -104,7 +104,7 @@ pub struct P2PState {
     ///
     /// `Option` because Steam may not know it (it reports 0). When
     /// `using_relay` is true this may be a relay's address, not the peer's
-    /// (Valve's ISteamNetworking documentation says so).
+    /// (`relay.rs` describes the two reporting modes).
     pub remote: Option<SocketAddrV4>,
 }
 

@@ -11,11 +11,10 @@
 //! Unlike the kernel UDP events in `etw.rs`, this provider delivers packet
 //! **bytes**. Only connection metadata is read from them, never game data
 //! (`gturn.rs` has the formats):
-//! - from a Valve relay address: the wrapper's source address (which names
-//!   the relayed player), and the credential in the relay's answers to this
-//!   PC's connectivity checks;
+//! - from a Valve relay address: the wrapper's source-address attribute, and
+//!   the credential in the relay's answers to this PC's connectivity checks;
 //! - from any other public address: the credential in a connectivity check
-//!   (a 56-byte binding request), which ties that address to a session;
+//!   (a 56-byte binding request);
 //! - **exact ping**: this PC's own checks (send path) and their answers,
 //!   paired by the check's 16-byte transaction ID (see [`Pairer`]), on
 //!   public paths and to a player on the same LAN (see [`on_frame`]).
@@ -72,7 +71,7 @@ const FILETIME_UNIX_EPOCH: i64 = 116_444_736_000_000_000;
 /// What one received packet tells about a session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Seen {
-    /// A relay's data indication naming the player it came from.
+    /// A relay's data indication and its source-address attribute.
     Wrapped { t_ns: i128, player: SocketAddrV4 },
     /// A relay's answer to this PC's check: `cred` is this PC's credential
     /// for the session carried on `relay`.
@@ -80,7 +79,7 @@ pub enum Seen {
         relay: SocketAddrV4,
         cred: gturn::Cred,
     },
-    /// A check sent straight from `player`, naming this PC's credential.
+    /// A check from `player` naming this PC's credential.
     PlayerCred {
         t_ns: i128,
         player: SocketAddrV4,
@@ -630,7 +629,7 @@ mod tests {
                 cred: mine
             })
         );
-        // The player's own check: our credential, then the player's.
+        // A check from the player: our credential, then the player's.
         let req = ether(
             player(),
             me(),

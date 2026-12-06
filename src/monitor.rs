@@ -346,15 +346,10 @@ fn peer_jitter(
         .and_then(|(_, j)| j.jitter_ms())
 }
 
-/// Whether this build shows other players' IP addresses (and city-level
-/// locations): only the developer build (`--features dev`).
-pub const SHOW_IPS: bool = cfg!(feature = "dev");
-
-/// An endpoint for display: relay addresses are Valve's and always shown;
-/// anything else may be a player's address, shown only in the developer
-/// build.
+/// An endpoint for display: relay addresses are Valve's and shown; anything
+/// else may be a player's address and is hidden.
 fn show_ep(ep: SocketAddrV4, is_relay: bool) -> String {
-    if SHOW_IPS || is_relay {
+    if is_relay {
         ep.to_string()
     } else {
         "(hidden)".into()
@@ -400,8 +395,8 @@ struct PeerView {
     /// Steam's remote when the current relay episode started (a change
     /// starts a new episode for `playerip`).
     relay_remote: Option<SocketAddrV4>,
-    /// The player's own address, once linked (`playerip.rs`), and the
-    /// endpoint its direct inbound stream arrives from, if it comes that way.
+    /// The player's location link (`playerip.rs`), and the direct endpoint
+    /// counted for it, if any.
     player_link: Option<playerip::Link>,
     player_ep: Option<SocketAddrV4>,
     /// Another live player reports the same remote (two relayed players on
@@ -734,9 +729,9 @@ pub fn run(args: MonitorArgs) -> Result<()> {
     if tcp_paths.is_some() {
         store.set_meta("tcp_fallback", "on")?;
     }
-    // Relayed players' own addresses (`playerip.rs`): direct streams from ETW,
-    // plus relay wrapper headers (`pktcap.rs`, on unless
-    // `--no-relay-header`).
+    // Location links for relayed players (`playerip.rs`): sightings from ETW,
+    // plus relay wrapper headers and check credentials (`pktcap.rs`, on
+    // unless `--no-relay-header`).
     let mut players = playerip::Matcher::default();
     let mut hdr = RelayHeader::new(!args.no_relay_header && trace.is_some(), &store)?;
 
@@ -903,7 +898,7 @@ pub fn run(args: MonitorArgs) -> Result<()> {
             t,
         )?;
 
-        // 4b. Relayed players' own addresses.
+        // 4b. Location links for relayed players.
         hdr.guard(&store)?;
         update_players(
             &active,
@@ -1264,17 +1259,16 @@ fn reporters(peers: &HashMap<SteamId, PeerView>, ep: SocketAddrV4) -> Vec<SteamI
 }
 
 /// Inbound stream rate above which a mostly-inbound, non-Valve steam.exe
-/// endpoint counts as a player's direct stream (DS3 sends ~12–30 a second).
+/// endpoint counts as a direct sighting (DS3 sends ~12–30 a second).
 const DIRECT_MIN_PPS: f64 = relay::GAME_IN_PPS;
-/// Outbound rate below which the stream counts as one-way. Steam still sends
-/// its connectivity checks to the player's address, ~2 a second (Run 1b
-/// capture: 1.9–2.1 pps, never answered as checks), while a two-way direct
-/// session sends 25–55.
+/// Outbound rate below which the stream counts as one-way: about 2
+/// connectivity checks a second (Run 1b capture: 1.9–2.1 pps, never answered
+/// as checks), while a two-way direct session sends 25–55.
 const DIRECT_MAX_OUT_PPS: f64 = 5.0;
 
-/// Whether a steam.exe endpoint looks like a relayed player's direct
-/// stream: a public, non-relay address sending at game rate while this PC
-/// sends (almost) nothing back to it.
+/// Whether a steam.exe endpoint counts as a direct sighting: a public,
+/// non-relay address sending at game rate while this PC sends (almost)
+/// nothing back to it.
 /// Players send from ephemeral or Steam ports, never from a well-known
 /// service port (a web server on 443, say).
 fn direct_stream(ep: &SocketAddrV4, pps_in: f64, pps_out: f64, is_relay: bool) -> bool {
@@ -1293,7 +1287,7 @@ const DIRECT_FRESH_NS: i128 = 15_000_000_000;
 #[allow(clippy::too_many_arguments)]
 /// The player-address step, after the relay step (rules in `playerip.rs`):
 /// note relay episode starts and Steam-reported player addresses, collect
-/// direct streams from steam.exe's unclaimed endpoints, link, and log each
+/// direct sightings from steam.exe's unclaimed endpoints, link, and log each
 /// new sighting (`player_seen`) and link (`player_link`, event
 /// `player_linked`).
 fn update_players(
@@ -1378,9 +1372,9 @@ fn update_players(
         } else {
             None
         };
-        // Count the player's own stream for it (so its packets, rates and
-        // jitter are logged under its Steam ID), on an exact link only. E6:
-        // with a VPN, the whole inbound game stream arrived this way.
+        // Count the direct endpoint for the player (so its packets, rates
+        // and jitter are logged under its Steam ID), on an exact link only
+        // (E6).
         let old = v
             .player_ep
             .filter(|e| by_endpoint.get(e) == Some(id) && !v.relay_eps.contains(e))
@@ -1403,10 +1397,10 @@ fn update_players(
     Ok(())
 }
 
-/// Which of a relayed player's own endpoints to count for it: its direct
-/// stream, only when the player's address is known exactly (Steam's report
-/// or a session credential; a timing guess could belong to another player,
-/// the Run 1 attribution bug) and no other peer already owns the endpoint.
+/// Which direct endpoint to count for a relayed player: only on an exact
+/// link (Steam's report or a session credential; a timing guess could belong
+/// to another player, the Run 1 attribution bug) and when no other peer
+/// already owns the endpoint.
 fn counted_player_ep(
     ep: Option<SocketAddrV4>,
     link: Option<playerip::Link>,
@@ -1837,8 +1831,8 @@ fn drain_etw(
                 source: RttSource::EtwStun,
             };
             let id = if counted {
-                // Not a shared relay remote, and not the player's own direct
-                // stream: checks there test another path than the one in use.
+                // Not a shared relay remote, and not the player's direct
+                // endpoint: checks there test another path than the one in use.
                 by_endpoint.get(&m.remote).copied().filter(|id| {
                     !peers.get(id).is_some_and(|v| {
                         (v.shared_remote && v.state.remote == Some(m.remote))
@@ -2050,7 +2044,8 @@ fn locate(
             GeoSubject::Peer,
             &GeoRow {
                 country: g.country.as_deref(),
-                city: g.city.as_deref(),
+                // A player's city is not kept; the column stays for old runs.
+                city: None,
                 lat: g.location.map(|l| l.lat),
                 lon: g.location.map(|l| l.lon),
                 accuracy_km: g.accuracy_km,
@@ -2072,36 +2067,31 @@ fn opt(v: Option<f64>, prec: usize) -> String {
 }
 
 /// The relay's place: Valve's site code and city (e.g. `sea Seattle`), else
-/// the GeoIP country and city. A relay is Valve's server, so its city is
-/// shown in every build.
+/// the GeoIP place and city. A relay is Valve's server, so its city is
+/// shown.
 fn relay_label(r: &RelayGeo) -> String {
     match (r.site, &r.geo) {
         (Some(p), _) => format!("{} {}", p.code, p.desc.split(" (").next().unwrap_or(p.desc)),
-        (None, Some(g)) => format!("? {}", geo::place_label(g, true)),
+        (None, Some(g)) => match &g.city {
+            Some(c) => format!("? {} {c}", geo::place_label(g)),
+            None => format!("? {}", geo::place_label(g)),
+        },
         (None, None) => "?".into(),
     }
 }
 
-/// How the player's own address was found, for the relay details. The
-/// address itself only in the developer build.
+/// How the player was linked, for the relay details.
 fn player_line(v: &PeerView) -> String {
     let Some(l) = v.player_link else {
         return "not linked yet".into();
     };
     let how = match l.source {
         Source::Steam => "reported by Steam",
-        Source::Credential => "from the player's own checks for this session (exact)",
-        Source::Direct => "from the player's direct inbound stream (timing)",
+        Source::Credential => "by session ID (exact)",
+        Source::Direct => "by stream timing",
         Source::Wrapper => "from the relay header (timing)",
     };
-    if SHOW_IPS {
-        let ep = v
-            .player_ep
-            .map_or_else(|| l.ip.to_string(), |e| e.to_string());
-        format!("{ep}, {how}")
-    } else {
-        format!("linked, {how}")
-    }
+    format!("linked, {how}")
 }
 
 /// Cut a label to `w` characters for a fixed-width column.
@@ -2119,8 +2109,7 @@ fn trunc(s: &str, w: usize) -> String {
 /// Below the peer table it lists, for relayed peers, the relay server and
 /// each relay endpoint; then "unattributed" endpoints: addresses the game
 /// exchanges packets with that no Steam session claims (matchmaking servers,
-/// or peers missing from the coplay list). Players' addresses appear only in
-/// the developer build (`SHOW_IPS`).
+/// or peers missing from the coplay list). Players' addresses are hidden.
 fn draw(
     peers: &HashMap<SteamId, PeerView>,
     current: &[SteamId],
@@ -2148,14 +2137,8 @@ fn draw(
         Provenance::Estimated.as_str(),
         Provenance::Unknown.as_str()
     ));
-    let remote_head = if SHOW_IPS {
-        format!("{:<21} ", "remote")
-    } else {
-        String::new()
-    };
-    let loc_w = if SHOW_IPS { 30 } else { 22 };
     out.push_str(&format!(
-        "{:<17} {:<16} {:<3} {:<5} {:<4} {remote_head}{:>6} {:>6} {:>6} {:>6} {:>6} {:>5} {:>5} {:>7} {:>7} {:<loc_w$} {:<14} {:>6} {:>6} {:>5}\n",
+        "{:<17} {:<16} {:<3} {:<5} {:<4} {:>6} {:>6} {:>6} {:>6} {:>6} {:>5} {:>5} {:>7} {:>7} {:<22} {:<14} {:>6} {:>6} {:>5}\n",
         "steam_id", "name", "st", "relay", "via", "last", "med", "p95", "sd", "ipdv",
         "jit", "nrep%", "pps_in", "pps_out", "player", "relay_loc", "km", "bound", "infl"
     ));
@@ -2184,23 +2167,10 @@ fn draw(
         } else {
             "-"
         };
-        // For a relayed peer, `remote` is the relay endpoint carrying the
-        // checks (where RTT and nrep come from); pps sums every endpoint
-        // counted for the peer.
+        // RTT and nrep come from the endpoint carrying the checks (the relay
+        // endpoint for a relayed peer); pps sums every endpoint counted for
+        // the peer.
         let stun_ep = v.stun_endpoint(matcher);
-        let shown_ep = if v.relay_eps.is_empty() {
-            v.state.remote
-        } else {
-            stun_ep
-        };
-        let remote = if SHOW_IPS {
-            format!(
-                "{:<21} ",
-                shown_ep.map_or_else(|| "-".into(), |r| r.to_string())
-            )
-        } else {
-            String::new()
-        };
         let relayed = v.evidence.relayed(det);
         let inferred = !v.relay_eps.is_empty() || v.evidence.remote_is_relay(det);
         let relay_col = match (relayed, inferred) {
@@ -2235,13 +2205,9 @@ fn draw(
             ),
             None => (relay_col, opt(noreply, 0), pin, pout, jit),
         };
-        // Two separate places: the player's own (from their public IP; the
-        // country and region in the public build, plus the city in the
-        // developer build) and the Valve relay in use, if any.
-        let mut player = v
-            .geo
-            .as_ref()
-            .map_or_else(|| "-".into(), |g| geo::place_label(g, SHOW_IPS));
+        // Two separate places: the player's own (country and province/state)
+        // and the Valve relay in use, if any.
+        let mut player = v.geo.as_ref().map_or_else(|| "-".into(), geo::place_label);
         if let Some(k) = v.net_kind {
             player = format!("{player} {}", k.label());
         }
@@ -2271,7 +2237,7 @@ fn draw(
             .take(16)
             .collect();
         out.push_str(&format!(
-            "{:<17} {:<16} {:<3} {:<5} {:<4} {remote}{:>6} {:>6} {:>6} {:>6} {:>6} {:>5} {:>5} {:>7} {:>7} {:<loc_w$} {:<14} {:>6} {:>6} {:>5}\n",
+            "{:<17} {:<16} {:<3} {:<5} {:<4} {:>6} {:>6} {:>6} {:>6} {:>6} {:>5} {:>5} {:>7} {:>7} {:<22} {:<14} {:>6} {:>6} {:>5}\n",
             id.to_string(),
             name,
             st,
@@ -2286,7 +2252,7 @@ fn draw(
             loss_col,
             opt(pin, 0),
             opt(pout, 0),
-            trunc(&player, loc_w),
+            trunc(&player, 22),
             trunc(&relay_loc, 14),
             opt(km, 0),
             opt(bound, 1),
@@ -2329,9 +2295,7 @@ fn draw(
         .iter()
         .any(|(_, v)| v.geo.is_none() && v.relay_geo.is_some())
     {
-        out.push_str(
-            "player '-' on a relayed row: Steam gave a relay address, and the player's own address isn't linked yet\n",
-        );
+        out.push_str("player '-' on a relayed row: the player's location isn't known yet\n");
     }
     for (_, v) in shown.iter().filter(|(_, v)| v.shared_remote) {
         let name = v.persona.clone().unwrap_or_else(|| "?".into());
@@ -2430,7 +2394,7 @@ fn draw(
             "\nRelay for {name}: {rip} ({place}); evidence {}\n",
             v.evidence.log_detail()
         ));
-        out.push_str(&format!("  player address: {}\n", player_line(v)));
+        out.push_str(&format!("  player location: {}\n", player_line(v)));
         out.push_str(&format!(
             "  {:<21} {:<8} {:<5} {:>6} {:>6} {:>9} {:>9} {:>11} {:>11}\n",
             "endpoint",
@@ -2558,8 +2522,8 @@ mod tests {
     use super::*;
     use std::net::Ipv4Addr;
 
-    /// Run 1b: a relayed player's own stream arrives at ~30 pps while this PC
-    /// sends only Steam's ~2 checks a second back; a two-way session, a LAN
+    /// Run 1b: a direct sighting is ~30 pps inbound while this PC sends only
+    /// Steam's ~2 checks a second back; a two-way session, a LAN
     /// address, a relay or a web server on 443 is not such a stream.
     #[test]
     fn direct_stream_is_one_way_game_rate_from_a_public_player_port() {
@@ -2623,16 +2587,11 @@ mod tests {
     }
 
     #[test]
-    fn player_addresses_only_in_the_developer_build() {
+    fn player_addresses_are_hidden() {
         let player = SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 20), 50704);
         let relay = SocketAddrV4::new(Ipv4Addr::new(205, 196, 6, 1), 4380);
         assert_eq!(show_ep(relay, true), relay.to_string());
-        let shown = show_ep(player, false);
-        if cfg!(feature = "dev") {
-            assert_eq!(shown, "198.51.100.20:50704");
-        } else {
-            assert_eq!(shown, "(hidden)");
-        }
+        assert_eq!(show_ep(player, false), "(hidden)");
     }
 
     const GAME: u32 = 100;
@@ -2981,7 +2940,7 @@ mod relay_step_tests {
     fn e1_layout_finds_the_relay_from_traffic() {
         let mut r = Rig::new("e1");
         let id = SteamId(1);
-        // Steam: relayed, remote = the player's public IP (no packets go there).
+        // Steam: relayed, remote = a public, non-relay address (no packets go there).
         let public = SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 20), 27015);
         r.side.traffic.insert(relay(4380), tr(23, 43, true));
         r.step(&[(id, state(true, public))], "F,P,A,L");
@@ -2989,7 +2948,7 @@ mod relay_step_tests {
         assert_eq!(v.evidence.letters(), "F");
         assert_eq!(v.relay_ip, Some(*relay(0).ip()));
         assert_eq!(v.relay_eps, vec![relay(4380)]);
-        // The relay is placed; the player's address isn't touched here.
+        // The relay is placed; the player's location isn't touched here.
         assert!(v.relay_geo.is_some());
         // Peer leaves: attribution removed and logged.
         r.step(&[], "F,P,A,L");

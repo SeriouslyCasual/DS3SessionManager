@@ -1,16 +1,12 @@
 //! The relay wrapper's header, and the link-layer frames it arrives in.
 //!
-//! In E2 mode, some relayed players' packets reach this PC wrapped by a
-//! nearby Steam relay in a pre-TURN message in the RFC 3489 style (as in
-//! libjingle's GTURN): a **data indication** (type `0x0115`) with a relay
-//! cookie (`0x000F`), the **source address** (`0x0012`) and the original
-//! packet in a DATA attribute (`0x0013`).
-//!
-//! `0x0012` is the other player's public IP:port as the relay sees it,
-//! unencrypted and not XOR-ed. Checked against packet captures on the LAN
-//! (E2/E3) and online (2026-11-15: all 16 addresses seen were players, none a
-//! relay; one equalled the IP Steam itself reported for that player, another
-//! kept the player's LAN port).
+//! In E2 mode, some packets from a Steam relay arrive wrapped in a pre-TURN
+//! message in the RFC 3489 style (as in libjingle's GTURN): a **data
+//! indication** (type `0x0115`) with a relay cookie (`0x000F`), a **source
+//! address** (`0x0012`, IPv4, not XOR-ed) and the original packet in a DATA
+//! attribute (`0x0013`). The source address feeds the location lookup
+//! (`playerip.rs`). The parser was checked against packet captures on the
+//! LAN (E2/E3) and online (2026-11-15).
 //!
 //! Only this header is parsed. The DATA attribute (the game's own payload)
 //! is never read or kept.
@@ -24,7 +20,7 @@ const ATTR_DATA: u16 = 0x0013;
 const ATTR_COOKIE: u16 = 0x000F;
 const HEADER: usize = 20;
 
-/// The other player's address from a wrapped packet's UDP payload, or `None`
+/// The source address from a wrapped packet's UDP payload, or `None`
 /// unless it is a well-formed data indication.
 ///
 /// Strict, like `analysis/e2_validate.py`'s `unwrap_gturn`: exact length
@@ -79,11 +75,9 @@ pub type Cred = [u8; CRED_LEN];
 /// Steam's connectivity checks (the 56-byte requests and 68-byte answers)
 /// carry a 32-byte USERNAME: the **receiver's** 16-byte credential followed
 /// by the **sender's**, ICE-style (cf. RFC 8445, without the colon). This PC uses
-/// a different credential for each player's session, and the same one on
-/// every path of that session: in its checks through the relay (echoed in
-/// the relay's answers) and in the player's own checks sent straight here.
-/// So the credential ties a player's address to the relay endpoint Steam
-/// reports for that player, without any timing (Run 1b capture, 2026-11-15).
+/// a different credential for each player's session and the same one on
+/// every path of that session, so a credential identifies the session
+/// without any timing (Run 1b capture, 2026-11-15).
 ///
 /// Returns the message type and the two halves `(receiver, sender)`, for a
 /// well-formed binding request or success response with such a USERNAME.
