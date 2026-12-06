@@ -2,6 +2,8 @@
 
 This page summarises the first project phase: the literature review, the Steam peer-to-peer architecture study, and the examination of existing tools. **All three are complete.** Claims about software behaviour come from public documentation or source code. Anything still unconfirmed is marked **open** and is assigned to an experiment.
 
+Results of the experiments are on [Results at a glance](../results.md).
+
 ---
 
 ## 1. Literature review

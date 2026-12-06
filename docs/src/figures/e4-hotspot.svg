@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 736 208" width="736" height="208" role="img" aria-label="Range chart of ping in three sessions. Direct: minimum 31.6, median 45.9, 95th percentile 67.8 ms. Relayed 1: 76.9, 134.0, 174.1 ms. Relayed 2: 72.5, 133.8, 164.3 ms." font-family="'Open Sans','Segoe UI',system-ui,-apple-system,sans-serif" font-size="14" fill="#E8DFCC">
+<g stroke="#3A332A" stroke-width="1"><line x1="110.0" y1="8" x2="110.0" y2="148"/><line x1="254.0" y1="8" x2="254.0" y2="148"/><line x1="398.0" y1="8" x2="398.0" y2="148"/><line x1="542.0" y1="8" x2="542.0" y2="148"/><line x1="686.0" y1="8" x2="686.0" y2="148"/></g>
+<text x="110.0" y="168.0" text-anchor="middle" fill="#A79C86">0</text>
+<text x="254.0" y="168.0" text-anchor="middle" fill="#A79C86">50</text>
+<text x="398.0" y="168.0" text-anchor="middle" fill="#A79C86">100</text>
+<text x="542.0" y="168.0" text-anchor="middle" fill="#A79C86">150</text>
+<text x="686.0" y="168.0" text-anchor="middle" fill="#A79C86">200 ms</text>
+<text x="0.0" y="45.0" text-anchor="start" fill="#E8DFCC">Direct</text>
+<line x1="201.0" y1="40" x2="305.3" y2="40" stroke="#5B9FD0" stroke-width="6" stroke-linecap="round" opacity="0.5"/>
+<circle cx="242.2" cy="40" r="7" fill="#5B9FD0" stroke="#221D17" stroke-width="2"/>
+<text x="242.2" y="26.0" text-anchor="middle" fill="#E8DFCC">45.9</text>
+<text x="0.0" y="89.0" text-anchor="start" fill="#E8DFCC">Relayed 1</text>
+<line x1="331.5" y1="84" x2="611.4" y2="84" stroke="#E07B39" stroke-width="6" stroke-linecap="round" opacity="0.5"/>
+<path d="M495.9 76.0 L503.9 84.0 L495.9 92.0 L487.9 84.0 Z" fill="#E07B39" stroke="#221D17" stroke-width="2"/>
+<text x="495.9" y="70.0" text-anchor="middle" fill="#E8DFCC">134.0</text>
+<text x="0.0" y="133.0" text-anchor="start" fill="#E8DFCC">Relayed 2</text>
+<line x1="318.8" y1="128" x2="583.2" y2="128" stroke="#E07B39" stroke-width="6" stroke-linecap="round" opacity="0.5"/>
+<path d="M495.3 120.0 L503.3 128.0 L495.3 136.0 L487.3 128.0 Z" fill="#E07B39" stroke="#221D17" stroke-width="2"/>
+<text x="495.3" y="114.0" text-anchor="middle" fill="#E8DFCC">133.8</text>
+<circle cx="8" cy="194" r="6" fill="#5B9FD0"/><text x="22.0" y="199.0" text-anchor="start" fill="#E8DFCC">direct</text>
+<path d="M88.0 187.0 L95.0 194.0 L88.0 201.0 L81.0 194.0 Z" fill="#E07B39" stroke="#221D17" stroke-width="0"/><text x="102.0" y="199.0" text-anchor="start" fill="#E8DFCC">relayed</text>
+</svg>

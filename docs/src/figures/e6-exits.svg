@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 736 288" width="736" height="288" role="img" aria-label="Dot chart of the change in median ping for every tested VPN exit against Steam's own route, in four pairs of players. Two dots, both on the path of about 12,600 km, are faster, by 9 and 11 ms. Every other exit is slower, by 5 to 173 ms." font-family="'Open Sans','Segoe UI',system-ui,-apple-system,sans-serif" font-size="14" fill="#E8DFCC">
+<line x1="250.6" y1="16" x2="250.6" y2="226" stroke="#E8DFCC" stroke-width="1.5"/>
+<text x="250.6" y="246.0" text-anchor="middle" fill="#A79C86">0</text>
+<line x1="377.1" y1="16" x2="377.1" y2="226" stroke="#3A332A" stroke-width="1"/>
+<text x="377.1" y="246.0" text-anchor="middle" fill="#A79C86">+50</text>
+<line x1="503.6" y1="16" x2="503.6" y2="226" stroke="#3A332A" stroke-width="1"/>
+<text x="503.6" y="246.0" text-anchor="middle" fill="#A79C86">+100</text>
+<line x1="630.1" y1="16" x2="630.1" y2="226" stroke="#3A332A" stroke-width="1"/>
+<text x="630.1" y="246.0" text-anchor="middle" fill="#A79C86">+150 ms</text>
+<text x="244.6" y="12.0" text-anchor="end" fill="#A79C86" font-size="13">faster</text>
+<text x="256.6" y="12.0" text-anchor="start" fill="#A79C86" font-size="13">slower than Steam's route</text>
+<text x="0.0" y="51.0" text-anchor="start" fill="#E8DFCC">LAN, direct path blocked</text>
+<path d="M263.8 38.5 L271.3 46.0 L263.8 53.5 L256.3 46.0 Z" fill="#E07B39" stroke="#221D17" stroke-width="2"/>
+<path d="M270.1 24.5 L277.6 32.0 L270.1 39.5 L262.6 32.0 Z" fill="#E07B39" stroke="#221D17" stroke-width="2"/>
+<path d="M597.2 38.5 L604.7 46.0 L597.2 53.5 L589.7 46.0 Z" fill="#E07B39" stroke="#221D17" stroke-width="2"/>
+<text x="597.2" y="32.0" text-anchor="middle" fill="#E8DFCC">+137</text>
+<text x="0.0" y="101.0" text-anchor="start" fill="#E8DFCC">About 11,000 km</text>
+<path d="M270.8 88.5 L278.3 96.0 L270.8 103.5 L263.3 96.0 Z" fill="#E07B39" stroke="#221D17" stroke-width="2"/>
+<circle cx="286.0" cy="96" r="6.5" fill="#5B9FD0" stroke="#221D17" stroke-width="2"/>
+<circle cx="296.1" cy="82" r="6.5" fill="#5B9FD0" stroke="#221D17" stroke-width="2"/>
+<path d="M349.3 88.5 L356.8 96.0 L349.3 103.5 L341.8 96.0 Z" fill="#E07B39" stroke="#221D17" stroke-width="2"/>
+<path d="M465.6 88.5 L473.1 96.0 L465.6 103.5 L458.1 96.0 Z" fill="#E07B39" stroke="#221D17" stroke-width="2"/>
+<text x="465.6" y="82.0" text-anchor="middle" fill="#E8DFCC">+85</text>
+<text x="0.0" y="151.0" text-anchor="start" fill="#E8DFCC">About 7,900 km</text>
+<circle cx="268.3" cy="146" r="5.5" fill="#221D17" stroke="#E8DFCC" stroke-width="2"/>
+<circle cx="278.4" cy="132" r="5.5" fill="#221D17" stroke="#E8DFCC" stroke-width="2"/>
+<circle cx="688.3" cy="146" r="5.5" fill="#221D17" stroke="#E8DFCC" stroke-width="2"/>
+<text x="688.3" y="132.0" text-anchor="middle" fill="#E8DFCC">+173</text>
+<text x="0.0" y="201.0" text-anchor="start" fill="#E8DFCC">About 12,600 km</text>
+<circle cx="222.8" cy="196" r="6.5" fill="#5B9FD0" stroke="#221D17" stroke-width="2"/>
+<circle cx="227.8" cy="182" r="6.5" fill="#5B9FD0" stroke="#221D17" stroke-width="2"/>
+<circle cx="278.4" cy="196" r="6.5" fill="#5B9FD0" stroke="#221D17" stroke-width="2"/>
+<circle cx="281.0" cy="182" r="6.5" fill="#5B9FD0" stroke="#221D17" stroke-width="2"/>
+<circle cx="291.1" cy="210" r="6.5" fill="#5B9FD0" stroke="#221D17" stroke-width="2"/>
+<circle cx="324.0" cy="196" r="6.5" fill="#5B9FD0" stroke="#221D17" stroke-width="2"/>
+<text x="210.8" y="201.0" text-anchor="end" fill="#E8DFCC">−11</text>
+<circle cx="8" cy="274" r="6" fill="#5B9FD0"/>
+<text x="22.0" y="279.0" text-anchor="start" fill="#E8DFCC">direct session</text>
+<path d="M154.0 267.0 L161.0 274.0 L154.0 281.0 L147.0 274.0 Z" fill="#E07B39" stroke="#221D17" stroke-width="0"/>
+<text x="168.0" y="279.0" text-anchor="start" fill="#E8DFCC">relayed session</text>
+<circle cx="308" cy="274" r="5" fill="#221D17" stroke="#E8DFCC" stroke-width="2"/>
+<text x="322.0" y="279.0" text-anchor="start" fill="#E8DFCC">path not stated here</text>
+</svg>

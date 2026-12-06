@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 736 200" width="736" height="200" role="img" aria-label="Diagram of two pairs of players. Short path over a mobile hotspot: direct 46 ms, relayed 134 ms. Path of about 11,000 km: relayed 185 to 187 ms, direct 201 to 205 ms." font-family="'Open Sans','Segoe UI',system-ui,-apple-system,sans-serif" font-size="14" fill="#E8DFCC">
+<text x="0.0" y="16.0" text-anchor="start" fill="#A79C86">A short path (mobile hotspot)</text>
+<path d="M24 96 Q134.0 14 244 96" fill="none" stroke="#E07B39" stroke-width="2" stroke-dasharray="6 5"/>
+<line x1="24" y1="96" x2="244" y2="96" stroke="#5B9FD0" stroke-width="2"/>
+<path d="M134.0 46.0 L143.0 55.0 L134.0 64.0 L125.0 55.0 Z" fill="#221D17" stroke="#E07B39" stroke-width="2"/>
+<circle cx="24" cy="96" r="7" fill="#E8DFCC"/><circle cx="244" cy="96" r="7" fill="#E8DFCC"/>
+<text x="134.0" y="36.0" text-anchor="middle" fill="#E8DFCC">relayed 134 ms</text>
+<text x="134.0" y="118.0" text-anchor="middle" fill="#E8DFCC">direct 46 ms</text>
+<text x="24.0" y="140.0" text-anchor="middle" fill="#A79C86">PC-A</text>
+<text x="244.0" y="140.0" text-anchor="middle" fill="#A79C86">PC-B</text>
+<text x="330.0" y="16.0" text-anchor="start" fill="#A79C86">A path of about 11,000 km</text>
+<path d="M354 96 Q533.0 14 712 96" fill="none" stroke="#E07B39" stroke-width="2" stroke-dasharray="6 5"/>
+<line x1="354" y1="96" x2="712" y2="96" stroke="#5B9FD0" stroke-width="2"/>
+<path d="M533.0 46.0 L542.0 55.0 L533.0 64.0 L524.0 55.0 Z" fill="#221D17" stroke="#E07B39" stroke-width="2"/>
+<circle cx="354" cy="96" r="7" fill="#E8DFCC"/><circle cx="712" cy="96" r="7" fill="#E8DFCC"/>
+<text x="533.0" y="36.0" text-anchor="middle" fill="#E8DFCC">relayed 185–187 ms</text>
+<text x="533.0" y="118.0" text-anchor="middle" fill="#E8DFCC">direct 201–205 ms</text>
+<text x="354.0" y="140.0" text-anchor="middle" fill="#A79C86">PC-A</text>
+<text x="712.0" y="140.0" text-anchor="middle" fill="#A79C86">player</text>
+<line x1="0" y1="186" x2="26" y2="186" stroke="#5B9FD0" stroke-width="2"/>
+<text x="34.0" y="191.0" text-anchor="start" fill="#E8DFCC">direct path</text>
+<line x1="140" y1="186" x2="166" y2="186" stroke="#E07B39" stroke-width="2" stroke-dasharray="6 5"/>
+<text x="174.0" y="191.0" text-anchor="start" fill="#E8DFCC">relayed path, through a Steam relay</text>
+</svg>
