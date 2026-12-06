@@ -23,7 +23,7 @@
 //! Nothing but [`Seen`] values (time, addresses, credentials, RTT) leaves it.
 //!
 //! Cost control:
-//! - Packet Monitor captures UDP only, 128 bytes per packet, at the network
+//! - Packet Monitor captures UDP only, 160 bytes per packet, at the network
 //!   adapters only ([`Pktmon`]); only its packet event (160) is enabled, and
 //!   frames are dropped unless they carry one of the formats above;
 //! - the monitor watches [`Capture::events`] and stops the capture while the
@@ -71,11 +71,25 @@ const FILETIME_UNIX_EPOCH: i64 = 116_444_736_000_000_000;
 /// What one received packet tells about a session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Seen {
-    /// A relay's data indication and its source-address attribute.
-    Wrapped { t_ns: i128, player: SocketAddrV4 },
+    /// A relay's data indication and its source-address attribute. `relay`
+    /// is the relay endpoint that forwarded it: the endpoint carrying that
+    /// player's session (T5/T6).
+    ///
+    /// `size` is the wrapped packet's wire length (for the player's stream
+    /// rate and jitter on a relay endpoint shared by several players); `cred`
+    /// is this PC's credential when the wrapped packet is a connectivity
+    /// check (exact attribution of that session's checks).
+    Wrapped {
+        t_ns: i128,
+        relay: SocketAddrV4,
+        player: SocketAddrV4,
+        size: u32,
+        cred: Option<gturn::Cred>,
+    },
     /// A relay's answer to this PC's check: `cred` is this PC's credential
     /// for the session carried on `relay`.
     RelayCred {
+        t_ns: i128,
         relay: SocketAddrV4,
         cred: gturn::Cred,
     },
@@ -113,7 +127,7 @@ impl Pairer {
         let Some(u) = gturn::frame_udp(frame) else {
             return;
         };
-        // A request names the receiver's credential, then ours.
+        // A request names the receiver's credential, then this PC's.
         let Some((gturn::BINDING_REQUEST, _, mine)) = gturn::check_username(u.payload) else {
             return;
         };
@@ -177,12 +191,19 @@ fn is_player_ip(ip: std::net::Ipv4Addr) -> bool {
 fn classify(frame: &[u8], t_ns: i128) -> Option<Seen> {
     let u = gturn::frame_udp(frame)?;
     if valve::is_relay_address(*u.src.ip()) {
-        if let Some(player) = gturn::source_address(u.payload) {
-            return is_player_ip(*player.ip()).then_some(Seen::Wrapped { t_ns, player });
+        if let Some(ind) = gturn::indication(u.payload, u.wire_len) {
+            return is_player_ip(*ind.player.ip()).then_some(Seen::Wrapped {
+                t_ns,
+                relay: u.src,
+                player: ind.player,
+                size: u.wire_len as u32,
+                cred: ind.cred,
+            });
         }
-        // The answer echoes the check's USERNAME: relay's credential, then ours.
+        // The answer echoes the check's USERNAME: relay's credential, then this PC's.
         let (t, _, mine) = gturn::check_username(u.payload)?;
         return (t == gturn::BINDING_SUCCESS).then_some(Seen::RelayCred {
+            t_ns,
             relay: u.src,
             cred: mine,
         });
@@ -190,7 +211,7 @@ fn classify(frame: &[u8], t_ns: i128) -> Option<Seen> {
     if !is_player_ip(*u.src.ip()) {
         return None;
     }
-    // A check from the player: our credential first, then the player's.
+    // A check from the player: this PC's credential first, then the player's.
     let (t, mine, _) = gturn::check_username(u.payload)?;
     (t == gturn::BINDING_REQUEST).then_some(Seen::PlayerCred {
         t_ns,
@@ -247,26 +268,61 @@ fn on_frame(
 const ROUTE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 /// Bound on remembered routing answers.
 const MAX_ROUTES: usize = 256;
+/// Fresh routing lookups allowed per second. Each one opens a socket inside
+/// the capture callback, so a LAN host spraying check-shaped packets from
+/// many (spoofed) private addresses can't make every packet cost one.
+const ROUTE_LOOKUPS_PER_S: u32 = 20;
 
 /// This PC's source address toward a LAN address, from the routing table,
 /// remembered for [`ROUTE_TTL`] (checks arrive a few times a second).
 #[derive(Default)]
 struct Routes {
     cache: HashMap<Ipv4Addr, (Option<Ipv4Addr>, std::time::Instant)>,
+    /// Start of the current one-second lookup budget, and lookups used in it.
+    budget: Option<(std::time::Instant, u32)>,
 }
 
 impl Routes {
     fn source_toward(&mut self, ip: Ipv4Addr) -> Option<Ipv4Addr> {
-        let now = std::time::Instant::now();
+        self.source_toward_at(ip, std::time::Instant::now(), route_source)
+    }
+
+    /// [`Routes::source_toward`] with the clock and the lookup given. A
+    /// miss that can't be looked up (cache full of live answers, or this
+    /// second's budget spent) gives `None` and isn't remembered, so the
+    /// address is looked up once there is room again.
+    fn source_toward_at(
+        &mut self,
+        ip: Ipv4Addr,
+        now: std::time::Instant,
+        lookup: impl FnOnce(Ipv4Addr) -> Option<Ipv4Addr>,
+    ) -> Option<Ipv4Addr> {
         if let Some(&(src, at)) = self.cache.get(&ip)
             && now.duration_since(at) < ROUTE_TTL
         {
             return src;
         }
         if self.cache.len() >= MAX_ROUTES {
-            self.cache.clear();
+            self.cache
+                .retain(|_, &mut (_, at)| now.duration_since(at) < ROUTE_TTL);
+            if self.cache.len() >= MAX_ROUTES {
+                return None;
+            }
         }
-        let src = route_source(ip);
+        let used = match self.budget {
+            Some((start, n)) if now.duration_since(start) < std::time::Duration::from_secs(1) => n,
+            _ => {
+                self.budget = Some((now, 0));
+                0
+            }
+        };
+        if used >= ROUTE_LOOKUPS_PER_S {
+            return None;
+        }
+        if let Some((_, n)) = self.budget.as_mut() {
+            *n = used + 1;
+        }
+        let src = lookup(ip);
         self.cache.insert(ip, (src, now));
         src
     }
@@ -299,9 +355,10 @@ pub struct Pktmon {
     log: std::path::PathBuf,
 }
 
-/// Bytes kept per packet: enough for IP/UDP headers, the relay header and a
-/// 68-byte check answer, never much of the game's own data.
-const PKT_SIZE: u32 = 128;
+/// Bytes kept per packet: enough for link/IP/UDP headers (42), the relay
+/// header (44) and a wrapped 68-byte check answer, so wrapped checks arrive
+/// whole; the game's own data beyond that is trimmed and never read.
+const PKT_SIZE: u32 = 160;
 
 fn pktmon(args: &[&str]) -> Result<String> {
     let out = std::process::Command::new("pktmon")
@@ -402,6 +459,23 @@ pub fn start() -> Result<Capture> {
     Ok(c)
 }
 
+/// Stop whatever Packet Monitor capture is running and start a fresh one of
+/// ds3sm's own. For a capture that delivers nothing: one left running by an
+/// earlier run that ended without stopping it (T5 and T6, 2026-11-27: 0
+/// packet events in both runs, and `relay-header-test` reported 0 for the
+/// running capture until `pktmon stop`). Drop the old [`Capture`] first.
+pub fn restart() -> Result<Capture> {
+    let _ = pktmon(&["stop"]);
+    start()
+}
+
+impl Capture {
+    /// Whether ds3sm started the Packet Monitor capture this reads.
+    pub fn owns_pktmon(&self) -> bool {
+        self._pktmon.as_ref().is_some_and(Pktmon::owned)
+    }
+}
+
 /// Read Packet Monitor's packet events in this program's own ETW session.
 /// Packet Monitor must be capturing (see [`Pktmon`]); its provider writes
 /// each captured packet to every session that enables it.
@@ -458,6 +532,7 @@ pub fn listen() -> Result<Capture> {
 /// few seconds while sending small UDP packets to a TEST-NET address
 /// (RFC 5737, routed nowhere), and report what arrived. A control provider
 /// shows whether this program's event session works at all.
+/// Hidden command.
 pub fn self_test() -> Result<()> {
     let sock = std::net::UdpSocket::bind("0.0.0.0:0")?;
     let target = SocketAddrV4::new(std::net::Ipv4Addr::new(192, 0, 2, 1), 50002);
@@ -550,7 +625,10 @@ mod tests {
             classify(&ok, 5),
             Some(Seen::Wrapped {
                 t_ns: 5,
-                player: player()
+                relay: relay(),
+                player: player(),
+                size: 129,
+                cred: None,
             })
         );
         // The same bytes from a non-Valve sender are not an indication.
@@ -577,7 +655,7 @@ mod tests {
     /// than the 487 ms check interval. Pairing by ID gets them right.
     #[test]
     fn checks_pair_with_answers_by_transaction_id_even_past_the_interval() {
-        let (mine, relays) = (*b"PaQ7h7ockbCgChiS", *b"D0FXFIfnCe4dw9rS");
+        let (mine, relays) = (*b"testcredMINE0001", *b"testcredRELAY001");
         let far = SocketAddrV4::new(Ipv4Addr::new(45, 121, 184, 21), 4379);
         let ms = 1_000_000i128;
         let mut p = Pairer::default();
@@ -615,21 +693,22 @@ mod tests {
     #[test]
     fn credentials_come_from_relay_answers_and_player_checks_only() {
         let (mine, theirs, relays) = (
-            *b"TdfXKimqlCIyGP8i",
-            *b"1wACynUc9GzvttMh",
-            *b"Es5/a79d6wWfAYY2",
+            *b"testcredMINE0001",
+            *b"testcredTHEIRS01",
+            *b"testcredRELAY001",
         );
         let far = SocketAddrV4::new(Ipv4Addr::new(155, 133, 249, 180), 4379);
-        // Relay answer: relay's credential, then ours.
+        // Relay answer: relay's credential, then this PC's.
         let ans = ether(far, me(), &check(BINDING_SUCCESS, &relays, &mine, true));
         assert_eq!(
             classify(&ans, 1),
             Some(Seen::RelayCred {
+                t_ns: 1,
                 relay: far,
                 cred: mine
             })
         );
-        // A check from the player: our credential, then the player's.
+        // The player's own check: this PC's credential, then the player's.
         let req = ether(
             player(),
             me(),
@@ -754,9 +833,9 @@ mod tests {
         assert!(feed(&mut p, lan_peer(), me(), &theirs, 0).is_empty());
         assert!(feed(&mut p, me(), lan_peer(), &reply, MS).is_empty());
         assert!(p.pending.is_empty());
-        let ours = check_id(BINDING_REQUEST, &THEIRS, &MINE, 10);
+        let own = check_id(BINDING_REQUEST, &THEIRS, &MINE, 10);
         let back = check_id(BINDING_SUCCESS, &THEIRS, &MINE, 10);
-        feed(&mut p, me(), lan_peer(), &ours, 10 * MS);
+        feed(&mut p, me(), lan_peer(), &own, 10 * MS);
         assert_eq!(
             feed(&mut p, lan_peer(), me(), &back, 14 * MS),
             vec![Seen::Rtt {
@@ -766,6 +845,76 @@ mod tests {
                 rtt_ns: 4 * MS
             }]
         );
+    }
+
+    fn lan(i: u32) -> Ipv4Addr {
+        Ipv4Addr::from(u32::from(Ipv4Addr::new(10, 0, 0, 0)) + i)
+    }
+
+    /// Answers are reused within the TTL and looked up again after it.
+    #[test]
+    fn routes_are_cached_until_they_expire() {
+        let (mut r, t0) = (Routes::default(), std::time::Instant::now());
+        let calls = std::cell::Cell::new(0);
+        let look = |_: Ipv4Addr| {
+            calls.set(calls.get() + 1);
+            Some(*me().ip())
+        };
+        assert_eq!(r.source_toward_at(lan(1), t0, look), Some(*me().ip()));
+        assert_eq!(
+            r.source_toward_at(lan(1), t0 + ROUTE_TTL / 2, look),
+            Some(*me().ip())
+        );
+        assert_eq!(calls.get(), 1);
+        r.source_toward_at(lan(1), t0 + ROUTE_TTL + ROUTE_TTL / 2, look);
+        assert_eq!(calls.get(), 2);
+    }
+
+    /// A full cache drops expired answers first; while every answer is
+    /// still live, a new address isn't looked up (nor remembered as `None`).
+    #[test]
+    fn a_full_route_cache_evicts_expired_entries_else_looks_up_nothing() {
+        let (mut r, t0) = (Routes::default(), std::time::Instant::now());
+        let found = |_: Ipv4Addr| Some(*me().ip());
+        let sec = std::time::Duration::from_secs(1);
+        // Fill the cache within the lookup budget: 20 a second.
+        for i in 0..MAX_ROUTES as u32 {
+            let t = t0 + sec * (i / ROUTE_LOOKUPS_PER_S);
+            assert!(r.source_toward_at(lan(i), t, found).is_some());
+        }
+        assert_eq!(r.cache.len(), MAX_ROUTES);
+        let full_at = t0 + sec * 13;
+        let never = |_: Ipv4Addr| -> Option<Ipv4Addr> { panic!("looked up with a full cache") };
+        assert_eq!(r.source_toward_at(lan(9999), full_at, never), None);
+        assert!(!r.cache.contains_key(&lan(9999)));
+        // Cached addresses still answer.
+        assert!(r.source_toward_at(lan(0), full_at, never).is_some());
+        // Once the first second's 20 entries expire, there is room again.
+        let later = t0 + ROUTE_TTL + sec / 2;
+        assert!(r.source_toward_at(lan(9999), later, found).is_some());
+        assert_eq!(r.cache.len(), MAX_ROUTES - ROUTE_LOOKUPS_PER_S as usize + 1);
+    }
+
+    /// At most `ROUTE_LOOKUPS_PER_S` fresh lookups a second; a miss over the
+    /// budget is `None`, not remembered, and looked up in the next second.
+    #[test]
+    fn route_lookups_are_budgeted_per_second() {
+        let (mut r, t0) = (Routes::default(), std::time::Instant::now());
+        let calls = std::cell::Cell::new(0);
+        let look = |_: Ipv4Addr| {
+            calls.set(calls.get() + 1);
+            Some(*me().ip())
+        };
+        for i in 0..ROUTE_LOOKUPS_PER_S {
+            assert!(r.source_toward_at(lan(i), t0, look).is_some());
+        }
+        let over = lan(ROUTE_LOOKUPS_PER_S);
+        assert_eq!(r.source_toward_at(over, t0, look), None);
+        assert_eq!(calls.get(), ROUTE_LOOKUPS_PER_S);
+        assert!(!r.cache.contains_key(&over));
+        let next = t0 + std::time::Duration::from_secs(1);
+        assert!(r.source_toward_at(over, next, look).is_some());
+        assert_eq!(calls.get(), ROUTE_LOOKUPS_PER_S + 1);
     }
 
     /// The public cases don't consult the routing table.

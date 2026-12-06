@@ -8,8 +8,13 @@
 //! (`playerip.rs`). The parser was checked against packet captures on the
 //! LAN (E2/E3) and online (2026-11-15).
 //!
-//! Only this header is parsed. The DATA attribute (the game's own payload)
-//! is never read or kept.
+//! Only this header is parsed, plus one thing inside the DATA attribute:
+//! when the wrapped packet is a **connectivity check** (a STUN binding
+//! request or answer, not game data), its USERNAME names this PC's
+//! credential for that session. That ties exact check RTTs on a relay
+//! endpoint shared by several players to the right player (G1, 2026-11-28:
+//! one relay port carried 7 players). The game's own payload is never read
+//! or kept.
 
 use std::net::{Ipv4Addr, SocketAddrV4};
 
@@ -20,31 +25,43 @@ const ATTR_DATA: u16 = 0x0013;
 const ATTR_COOKIE: u16 = 0x000F;
 const HEADER: usize = 20;
 
-/// The source address from a wrapped packet's UDP payload, or `None`
-/// unless it is a well-formed data indication.
+/// What a relay data indication carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Indication {
+    /// The source address (the `0x0012` attribute).
+    pub player: SocketAddrV4,
+    /// This PC's credential, when the wrapped packet is a connectivity
+    /// check or answer (see the module notes).
+    pub cred: Option<Cred>,
+}
+
+/// Parse a wrapped packet's UDP payload `p`, of which `wire_len` bytes were
+/// on the wire (`p` can be shorter: the capture trims long packets).
 ///
-/// Strict, like `analysis/e2_validate.py`'s `unwrap_gturn`: exact length
-/// field, attributes that tile the body, and a relay cookie, a DATA attribute
-/// and an IPv4 source address all present. Steam doesn't pad the last
-/// attribute to 4 bytes, so it may end unpadded.
-pub fn source_address(p: &[u8]) -> Option<SocketAddrV4> {
-    if p.len() < HEADER || be16(p, 0)? != DATA_INDICATION {
+/// Strict, like `analysis/e2_validate.py`'s `unwrap_gturn`: the length field
+/// must match the wire length, the attributes must tile the body, and a
+/// relay cookie, a DATA attribute and an IPv4 source address must all be
+/// present. Steam doesn't pad the last attribute to 4 bytes, so it may end
+/// unpadded. Only the DATA attribute (always last) may be cut by the
+/// capture's trimming.
+pub fn indication(p: &[u8], wire_len: usize) -> Option<Indication> {
+    if p.len() < HEADER || p.len() > wire_len || be16(p, 0)? != DATA_INDICATION {
         return None;
     }
-    if usize::from(be16(p, 2)?) + HEADER != p.len() {
+    if usize::from(be16(p, 2)?) + HEADER != wire_len {
         return None;
     }
-    let (mut i, mut cookie, mut data, mut src) = (HEADER, false, false, None);
+    let (mut i, mut cookie, mut data, mut src) = (HEADER, None::<()>, None, None);
     while i < p.len() {
         let at = be16(p, i)?;
         let len = usize::from(be16(p, i + 2)?);
         let end = i + 4 + len;
-        if end > p.len() {
+        if end > wire_len || (end > p.len() && at != ATTR_DATA) {
             return None;
         }
         match at {
-            ATTR_COOKIE => cookie = true,
-            ATTR_DATA => data = true,
+            ATTR_COOKIE => cookie = Some(()),
+            ATTR_DATA => data = Some(&p[i + 4..end.min(p.len())]),
             // [reserved, family 1 = IPv4, port, address], big-endian.
             ATTR_SOURCE if len == 8 && p[i + 5] == 1 => {
                 let port = be16(p, i + 6)?;
@@ -53,13 +70,31 @@ pub fn source_address(p: &[u8]) -> Option<SocketAddrV4> {
             }
             _ => {}
         }
-        i = if end == p.len() {
-            end
-        } else {
-            i + 4 + ((len + 3) & !3)
-        };
+        if end >= p.len() {
+            i = end;
+            break;
+        }
+        i += 4 + ((len + 3) & !3);
     }
-    (i == p.len() && cookie && data).then_some(src).flatten()
+    if i < p.len().min(wire_len) || cookie.is_none() {
+        return None;
+    }
+    let data = data?;
+    // The player's check names this PC's credential first; an answer to
+    // this PC's check echoes its USERNAME, this PC's second.
+    let cred = match check_username(data) {
+        Some((BINDING_REQUEST, mine, _)) => Some(mine),
+        Some((BINDING_SUCCESS, _, mine)) => Some(mine),
+        _ => None,
+    };
+    Some(Indication { player: src?, cred })
+}
+
+#[cfg(test)]
+/// The source address from a complete wrapped packet (tests and callers
+/// without a wire length).
+pub fn source_address(p: &[u8]) -> Option<SocketAddrV4> {
+    indication(p, p.len()).map(|i| i.player)
 }
 
 /// Message type of a connectivity check (STUN binding request).
@@ -110,7 +145,10 @@ pub fn check_username(p: &[u8]) -> Option<(u16, Cred, Cred)> {
 pub struct Udp<'a> {
     pub src: SocketAddrV4,
     pub dst: SocketAddrV4,
+    /// The captured payload (may be trimmed).
     pub payload: &'a [u8],
+    /// The payload's length on the wire, from the UDP header.
+    pub wire_len: usize,
 }
 
 /// The IPv4 UDP datagram in a link-layer frame, if any. Handles Ethernet
@@ -157,6 +195,7 @@ fn ipv4_udp(ip: &[u8]) -> Option<Udp<'_>> {
         dst: SocketAddrV4::new(addr(16), be16(u, 2)?),
         // A captured fragment can stop early; take what is there.
         payload: u.get(8..ulen.clamp(8, u.len()))?,
+        wire_len: ulen.saturating_sub(8),
     })
 }
 
@@ -255,6 +294,34 @@ pub(crate) mod tests {
         assert_eq!(source_address(&[0u8; 10]), None);
     }
 
+    #[test]
+    fn trimmed_indications_still_name_the_player() {
+        // A 129-byte wrapped game packet cut to 100 bytes by the capture.
+        let p = indication(player(), &[1u8; 85]);
+        let got = super::indication(&p[..100], p.len()).unwrap();
+        assert_eq!(got.player, player());
+        assert_eq!(got.cred, None);
+        // The wire length must match the length field.
+        assert_eq!(super::indication(&p[..100], p.len() + 1), None);
+        // Trimming into the header attributes isn't accepted.
+        assert_eq!(super::indication(&p[..30], p.len()), None);
+    }
+
+    #[test]
+    fn a_wrapped_check_names_this_pcs_credential() {
+        let (me, them) = (*b"testcredMINE0001", *b"testcredTHEIRS01");
+        // The player's check: this PC's credential first.
+        let p = indication(player(), &check(BINDING_REQUEST, &me, &them, false));
+        let got = super::indication(&p, p.len()).unwrap();
+        assert_eq!((got.player, got.cred), (player(), Some(me)));
+        // The player's answer to this PC's check: this PC's second.
+        let p = indication(player(), &check(BINDING_SUCCESS, &them, &me, true));
+        assert_eq!(super::indication(&p, p.len()).unwrap().cred, Some(me));
+        // Offset of the check inside the indication, as in the captures.
+        let p = indication(player(), &check(BINDING_REQUEST, &me, &them, false));
+        assert_eq!(&p[44..46], &BINDING_REQUEST.to_be_bytes());
+    }
+
     /// A 56-byte check (or 68-byte answer, with `extra`) as in the capture:
     /// classic header, then USERNAME = receiver credential + sender's.
     pub(crate) fn check(t: u16, receiver: &[u8; 16], sender: &[u8; 16], extra: bool) -> Vec<u8> {
@@ -273,7 +340,7 @@ pub(crate) mod tests {
 
     #[test]
     fn check_usernames_split_into_receiver_and_sender() {
-        let (me, them) = (*b"TdfXKimqlCIyGP8i", *b"1wACynUc9GzvttMh");
+        let (me, them) = (*b"testcredMINE0001", *b"testcredTHEIRS01");
         let req = check(BINDING_REQUEST, &me, &them, false);
         assert_eq!(req.len(), 56, "the request size Steam uses");
         assert_eq!(check_username(&req), Some((BINDING_REQUEST, me, them)));
@@ -299,6 +366,7 @@ pub(crate) mod tests {
             src: relay,
             dst: me,
             payload: &p,
+            wire_len: p.len(),
         };
         let eth = ether(relay, me, &p);
         assert_eq!(frame_udp(&eth), Some(want));

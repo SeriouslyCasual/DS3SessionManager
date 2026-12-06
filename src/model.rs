@@ -112,8 +112,9 @@ pub struct P2PState {
 // RTT samples
 // ---------------------------------------------------------------------------
 
-/// Which measurement method produced an RTT sample. Only one exists today;
-/// the enum leaves room for others (e.g. packet-capture-based pairing).
+/// Which measurement method produced an RTT sample: ETW timing of the
+/// connectivity checks, Windows' TCP statistics on Steam's TCP fallback, or
+/// the packet capture's exact pairing by transaction ID.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RttSource {
     /// Kernel ETW UDP send/receive timing of STUN-sized packets.

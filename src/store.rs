@@ -34,11 +34,14 @@
 //! never exported.
 
 use crate::anon;
-use crate::model::{P2PState, RttSample, SteamId};
+use crate::model::{P2PState, RttSample, RttSource, SteamId};
 use crate::stun::EndpointCounters;
 use anyhow::{Context, Result};
 use rusqlite::{Connection, params};
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::net::Ipv4Addr;
+use std::net::SocketAddrV4;
 use std::path::Path;
 
 // The database layout, run once when the file is opened.
@@ -166,6 +169,15 @@ CREATE TABLE IF NOT EXISTS overhead (
     pktmon_events INTEGER,
     header_reading TEXT
 );
+-- Your own connection (`baseline.rs`): one row per target every 10 s.
+CREATE TABLE IF NOT EXISTS baseline (
+    t_ns INTEGER NOT NULL,
+    target TEXT NOT NULL,
+    sent INTEGER NOT NULL,
+    lost INTEGER NOT NULL,
+    median_ms REAL,
+    max_ms REAL
+);
 CREATE INDEX IF NOT EXISTS traffic_by_ep ON traffic (remote_ip, remote_port, t_ns);
 CREATE INDEX IF NOT EXISTS rtt_by_peer ON rtt (steam_id, t_ns);
 CREATE INDEX IF NOT EXISTS state_by_peer ON p2p_state (steam_id, t_ns);
@@ -178,7 +190,21 @@ CREATE INDEX IF NOT EXISTS state_by_peer ON p2p_state (steam_id, t_ns);
 /// pattern, so there's no explicit `close()` to forget.
 pub struct Store {
     conn: Connection,
+    /// Write policy state (see [`Store::insert_traffic`] and
+    /// [`Store::insert_rtt`]): the run file keeps every change, not every
+    /// repeat (G1: 96% of traffic rows repeated unchanged counters, and every
+    /// exact RTT sample had a size-and-timing twin).
+    last_traffic: RefCell<HashMap<SocketAddrV4, TrafficKey>>,
+    last_exact: RefCell<HashMap<SocketAddrV4, i128>>,
 }
+
+/// What makes a traffic row new: (packets in, packets out, owner).
+type TrafficKey = (u64, u64, Option<SteamId>);
+
+/// How long an exact RTT sample on an endpoint makes size-and-timing samples
+/// there redundant (checks come every ~0.5–1 s; the same hold as the
+/// monitor's statistics).
+const EXACT_COVERS_NS: i128 = 5_000_000_000;
 
 /// Geographic fields stored for a peer.
 // `GeoRow<'a>` has a *lifetime parameter*. Its `&'a str` fields borrow text
@@ -199,7 +225,7 @@ pub struct GeoRow<'a> {
 }
 
 /// Whose location a `geo` row describes. A relayed peer can have both: the
-/// player's and the relay server's.
+/// player's (when known) and the relay server's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GeoSubject {
     Peer,
@@ -271,7 +297,11 @@ impl Store {
                  DROP TABLE geo_v1;",
             )?;
         }
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            last_traffic: RefCell::new(HashMap::new()),
+            last_exact: RefCell::new(HashMap::new()),
+        })
     }
 
     /// Store one key/value fact about the run.
@@ -332,8 +362,6 @@ impl Store {
         Ok(())
     }
 
-    /// Append one RTT sample. `id` is `Option` because ETW can time a packet to an
-    /// endpoint that Steam hasn't (yet) reported as belonging to a peer.
     /// Log one steam.exe TCP event to a peer endpoint (TCP fallback
     /// only): kind is "send", "recv", "copy" or "retx", plus a send event's
     /// raw `startime`/`endtime` fields. Lets a capture check the kernel's
@@ -391,12 +419,33 @@ impl Store {
         Ok(())
     }
 
+    /// Log one RTT sample. `id` is `Option` because ETW can time a packet to
+    /// an endpoint that Steam hasn't (yet) reported as belonging to a peer.
+    /// A size-and-timing sample (`etw_stun`) on an endpoint that had an exact
+    /// one (`check_id`) in the last 5 s is the same exchange measured less
+    /// precisely, and isn't written.
     pub fn insert_rtt(
         &self,
         id: Option<SteamId>,
         remote: std::net::SocketAddrV4,
         s: &RttSample,
     ) -> Result<()> {
+        {
+            let mut ex = self.last_exact.borrow_mut();
+            match s.source {
+                RttSource::CheckId => {
+                    ex.insert(remote, s.t_ns);
+                }
+                RttSource::EtwStun
+                    if ex
+                        .get(&remote)
+                        .is_some_and(|&t| (s.t_ns - t).abs() <= EXACT_COVERS_NS) =>
+                {
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
         self.conn.execute(
             "INSERT INTO rtt VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
@@ -433,8 +482,8 @@ impl Store {
         Ok(())
     }
 
-    /// A sighting for the location lookup (`playerip.rs`); `t_ns` is when
-    /// its first packet arrived.
+    /// A sighting for the location lookup (`playerip.rs`); `t_ns` is when it
+    /// was first seen.
     pub fn insert_player_seen(
         &self,
         t_ns: i128,
@@ -480,8 +529,14 @@ impl Store {
         &self.conn
     }
 
-    /// Append one traffic snapshot.
+    /// Log one endpoint's traffic snapshot, only if its counters (or its
+    /// owner) changed since the last row for it: the counters are running
+    /// totals, so a skipped row loses nothing.
     pub fn insert_traffic(&self, r: &TrafficRow) -> Result<()> {
+        let key = (r.pkts_in, r.pkts_out, r.steam_id);
+        if self.last_traffic.borrow_mut().insert(r.remote, key) == Some(key) {
+            return Ok(());
+        }
         self.conn.execute(
             "INSERT INTO traffic (t_ns, steam_id, remote_ip, remote_port, role, pps_in, pps_out,
                  pkts_in, pkts_out, bytes_in, bytes_out, payload_in, payload_out, max_gap_in_ms,
@@ -543,6 +598,30 @@ impl Store {
                 sys.map(|s| s.2),
                 pktmon_events as i64,
                 header_reading,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// One 10 s baseline summary for a target (`baseline.rs`).
+    pub fn insert_baseline(
+        &self,
+        t_ns: i128,
+        target: &str,
+        sent: usize,
+        lost: usize,
+        median_ms: Option<f64>,
+        max_ms: Option<f64>,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO baseline VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                t_ns as i64,
+                target,
+                sent as i64,
+                lost as i64,
+                median_ms,
+                max_ms
             ],
         )?;
         Ok(())
@@ -806,8 +885,10 @@ fn net_of(ip: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Unit test: privacy guarantees deserve tests too. Build a tiny database with
-// a known Steam ID, IP and name, export it, and check none of them leak.
+// Unit tests: what is written, schema migrations, and the export's privacy
+// guarantees (`roundtrip_and_export_hides_identifiers` builds a tiny database
+// with a known Steam ID, IP and name, exports it, and checks none of them
+// leak).
 // ---------------------------------------------------------------------------
 #[cfg(test)]
 mod tests {
@@ -843,6 +924,61 @@ mod tests {
             (-1.0, -1, 0, "off".into()),
             "missing counters stay NULL"
         );
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repeats_are_not_written() {
+        let dir = std::env::temp_dir().join(format!("ds3sm-policy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let s = Store::open(&dir.join("run.sqlite")).unwrap();
+        let ep = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 9), 4380);
+        let count = |t: &str| -> i64 {
+            s.conn
+                .query_row(&format!("SELECT count(*) FROM {t}"), [], |r| r.get(0))
+                .unwrap()
+        };
+        // An exact sample makes the size-and-timing twin redundant; once
+        // exact samples stop for 5 s, size-and-timing ones are kept again.
+        let rtt = |t: i128, src| RttSample {
+            t_ns: t,
+            rtt_ms: 50.0,
+            source: src,
+        };
+        s.insert_rtt(None, ep, &rtt(1_000_000_000, RttSource::CheckId))
+            .unwrap();
+        s.insert_rtt(None, ep, &rtt(1_002_000_000, RttSource::EtwStun))
+            .unwrap();
+        assert_eq!(count("rtt"), 1);
+        s.insert_rtt(None, ep, &rtt(9_000_000_000, RttSource::EtwStun))
+            .unwrap();
+        assert_eq!(count("rtt"), 2);
+        // Traffic: unchanged counters are skipped, a change is written.
+        let mut row = TrafficRow {
+            t_ns: 1,
+            steam_id: None,
+            remote: ep,
+            role: "game",
+            pps_in: 0.0,
+            pps_out: 0.0,
+            pkts_in: 5,
+            pkts_out: 5,
+            bytes_in: 0,
+            bytes_out: 0,
+            payload: None,
+            max_gap_in_ms: 0.0,
+            jit_in: None,
+            jit_out: None,
+            stun: Default::default(),
+        };
+        s.insert_traffic(&row).unwrap();
+        row.t_ns = 2;
+        s.insert_traffic(&row).unwrap();
+        assert_eq!(count("traffic"), 1);
+        row.pkts_in = 6;
+        s.insert_traffic(&row).unwrap();
+        assert_eq!(count("traffic"), 2);
         drop(s);
         let _ = std::fs::remove_dir_all(&dir);
     }

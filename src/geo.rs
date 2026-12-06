@@ -71,8 +71,7 @@ pub fn fiber_rtt_lower_bound_ms(distance_km: f64) -> f64 {
 pub struct GeoInfo {
     /// ISO country code, e.g. "CA".
     pub country: Option<String>,
-    /// City name in English. Used only for Valve relay places; a player's
-    /// city is never shown or stored.
+    /// City name in English.
     pub city: Option<String>,
     /// First-level region (province or state): its ISO 3166-2 code if the
     /// database has one (GeoLite2 does), else its English name (DB-IP Lite).
@@ -84,20 +83,96 @@ pub struct GeoInfo {
 
 /// An open GeoIP database.
 ///
-/// `Reader<Vec<u8>>` means the reader owns the whole file loaded into memory
-/// (a `Vec<u8>` of bytes), so lookups never touch the disk.
+/// The file is memory-mapped: Windows loads only the pages lookups touch,
+/// instead of the whole file (E8: reading DB-IP City Lite whole cost about
+/// 127 MB of a 177 MB working set). Don't replace a database file while
+/// ds3sm runs.
 pub struct GeoDb {
-    reader: maxminddb::Reader<Vec<u8>>,
+    reader: maxminddb::Reader<maxminddb::Mmap>,
+}
+
+/// Map a database file. Kept in one place for the safety note.
+fn open_mapped(
+    path: &Path,
+) -> Result<maxminddb::Reader<maxminddb::Mmap>, maxminddb::MaxMindDbError> {
+    // SAFETY: the mapping is read-only and lives as long as the reader. The
+    // database files are only replaced by the user while ds3sm is closed
+    // (documented above); changing the file under a live mapping would be
+    // undefined behaviour.
+    unsafe { maxminddb::Reader::open_mmap(path) }
+}
+
+/// The City database the monitor and probe use by default: DB-IP City Lite
+/// (CC BY 4.0), which the user downloads into `geo/`. MaxMind GeoLite2 City
+/// is optional (users fetch it with their own free MaxMind account).
+pub const DEFAULT_CITY: &str = "geo/dbip-city-lite.mmdb";
+/// The database used when the default isn't there.
+pub const FALLBACK_CITY: &str = "geo/dbip-city-lite.mmdb";
+/// The optional, usually more accurate database (see [`DEFAULT_CITY`]).
+pub const GEOLITE_CITY: &str = "geo/GeoLite2-City.mmdb";
+
+/// The other City database, for a second opinion: DB-IP when GeoLite2 is
+/// in use and the reverse, if that file is there.
+pub fn second_city(used: &Path) -> Option<&'static Path> {
+    let other = if used == Path::new(GEOLITE_CITY) {
+        FALLBACK_CITY
+    } else {
+        GEOLITE_CITY
+    };
+    let p = Path::new(other);
+    (p != used && p.exists()).then_some(p)
+}
+
+/// A short name for a City database file, for the table.
+pub fn db_label(path: &Path) -> &'static str {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    if name.contains("geolite") {
+        "GeoLite2"
+    } else if name.contains("dbip") {
+        "DB-IP"
+    } else {
+        "GeoIP"
+    }
+}
+
+/// Two databases disagree enough to matter: a different country, or places
+/// more than [`DISAGREE_KM`] apart.
+pub const DISAGREE_KM: f64 = 500.0;
+
+pub fn disagree(a: &GeoInfo, b: &GeoInfo) -> bool {
+    match (&a.country, &b.country) {
+        (Some(x), Some(y)) if x != y => return true,
+        _ => {}
+    }
+    disagreement_km(a, b).is_some_and(|d| d > DISAGREE_KM)
 }
 
 impl GeoDb {
+    /// Open `path`; if that fails and `path` is the default, open the
+    /// fallback instead. Returns the database and the path actually used.
+    pub fn open_default_or(path: &Path) -> Result<(Self, std::path::PathBuf)> {
+        match Self::open(path) {
+            Ok(g) => Ok((g, path.to_path_buf())),
+            Err(e) if path == Path::new(DEFAULT_CITY) && DEFAULT_CITY != FALLBACK_CITY => {
+                let fb = Path::new(FALLBACK_CITY);
+                Self::open(fb)
+                    .map(|g| (g, fb.to_path_buf()))
+                    .map_err(|e2| e.context(format!("fallback also failed: {e2:#}")))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     /// Load the database file.
     ///
     /// `.with_context(|| ...)` attaches a human explanation to any error. The
     /// closure only runs if there *is* an error, so the `format!` costs
     /// nothing on success. `?` then returns the error to the caller.
     pub fn open(path: &Path) -> Result<Self> {
-        let reader = maxminddb::Reader::open_readfile(path)
+        let reader = open_mapped(path)
             .with_context(|| format!("opening GeoIP database {}", path.display()))?;
         Ok(Self { reader })
     }
@@ -145,12 +220,12 @@ impl GeoDb {
 /// recognise Valve relays (detector **A** in `relay.rs`) and to name the
 /// owners of other endpoints the game talks to.
 pub struct AsnDb {
-    reader: maxminddb::Reader<Vec<u8>>,
+    reader: maxminddb::Reader<maxminddb::Mmap>,
 }
 
 impl AsnDb {
     pub fn open(path: &Path) -> Result<Self> {
-        let reader = maxminddb::Reader::open_readfile(path)
+        let reader = open_mapped(path)
             .with_context(|| format!("opening ASN database {}", path.display()))?;
         Ok(Self { reader })
     }
@@ -166,15 +241,22 @@ impl AsnDb {
     }
 }
 
-/// A short place label: country and province/state, e.g. `CA-BC`. Missing
-/// parts are left out; `?` if nothing is known.
-pub fn place_label(g: &GeoInfo) -> String {
+/// A short place label: `FR-IDF`, or with `precise` (used for Valve's relay
+/// servers) `US-WA Seattle`. Missing parts are left out; `?` if nothing is
+/// known.
+pub fn place_label(g: &GeoInfo, precise: bool) -> String {
     let mut s = g.country.clone().unwrap_or_default();
     if let Some(r) = &g.region {
         if !s.is_empty() {
             s.push('-');
         }
         s.push_str(r);
+    }
+    if precise && let Some(c) = &g.city {
+        if !s.is_empty() {
+            s.push(' ');
+        }
+        s.push_str(c);
     }
     if s.is_empty() { "?".into() } else { s }
 }
@@ -353,8 +435,39 @@ pub fn is_virtual_lan(ip: Ipv4Addr) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// Unit tests, checked against well-known distances.
+// Unit tests. Distances are checked against well-known values.
 // ---------------------------------------------------------------------------
+#[cfg(test)]
+mod second_opinion_tests {
+    use super::*;
+
+    fn g(country: &str, lat: f64, lon: f64) -> GeoInfo {
+        GeoInfo {
+            country: Some(country.into()),
+            city: None,
+            region: None,
+            location: Some(LatLon { lat, lon }),
+            accuracy_km: None,
+        }
+    }
+
+    #[test]
+    fn disagreement_is_another_country_or_far_apart() {
+        // Salvador vs Buenos Aires (G1): another country.
+        assert!(disagree(&g("BR", -12.97, -38.5), &g("AR", -34.6, -58.4)));
+        // Skopje vs Kichevo: same country, ~80 km.
+        assert!(!disagree(&g("MK", 42.0, 21.43), &g("MK", 41.51, 20.96)));
+        // Paris vs Marseille: same country, ~660 km apart.
+        assert!(disagree(&g("FR", 48.86, 2.35), &g("FR", 43.3, 5.37)));
+    }
+
+    #[test]
+    fn labels() {
+        assert_eq!(db_label(Path::new(GEOLITE_CITY)), "GeoLite2");
+        assert_eq!(db_label(Path::new(FALLBACK_CITY)), "DB-IP");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -402,9 +515,10 @@ mod tests {
 
     #[test]
     fn place_labels() {
-        let g = info("CA", Some("BC"), Some("Victoria"));
-        assert_eq!(place_label(&g), "CA-BC");
-        assert_eq!(place_label(&info("US", None, None)), "US");
+        let g = info("FR", Some("IDF"), Some("Paris"));
+        assert_eq!(place_label(&g, false), "FR-IDF");
+        assert_eq!(place_label(&g, true), "FR-IDF Paris");
+        assert_eq!(place_label(&info("US", None, None), true), "US");
         let empty = GeoInfo {
             country: None,
             city: None,
@@ -412,7 +526,7 @@ mod tests {
             location: None,
             accuracy_km: None,
         };
-        assert_eq!(place_label(&empty), "?");
+        assert_eq!(place_label(&empty, false), "?");
     }
 
     #[test]

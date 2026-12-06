@@ -206,9 +206,121 @@ pub fn system_times() -> Option<(f64, f64, f64)> {
     Some((filetime_ms(i), filetime_ms(k), filetime_ms(u)))
 }
 
+// ---------------------------------------------------------------------------
+// Console close
+// ---------------------------------------------------------------------------
+// Closing the console window (the X button) sends CTRL_CLOSE_EVENT, and
+// Windows ends the process as soon as the handler returns, or after about
+// 5 s. The `ctrlc` crate's handler returns at once, so a run closed that way
+// never reached its cleanup (firewall rules stayed). This handler stops the
+// monitor and holds the process until the cleanup is done or the grace
+// period runs out. Logoff and shutdown events go the same way, though
+// Windows only sends them to console programs that load no window library.
+
+/// The stop flag the close handler sets (the monitor's own).
+static CLOSE_STOP: std::sync::OnceLock<std::sync::Arc<std::sync::atomic::AtomicBool>> =
+    std::sync::OnceLock::new();
+/// Set once the monitor has cleaned up; the close handler then returns.
+static CLEANUP_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// How long the close handler waits for the cleanup, under Windows' ~5 s.
+const CLOSE_GRACE: std::time::Duration = std::time::Duration::from_millis(4_500);
+
+/// Console events that end the process (close, logoff, shutdown), as
+/// opposed to Ctrl+C and Ctrl+Break, which the monitor's own handler takes.
+fn ends_process(ctrl: u32) -> bool {
+    use windows::Win32::System::Console::{
+        CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT,
+    };
+    matches!(
+        ctrl,
+        CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT | CTRL_SHUTDOWN_EVENT
+    )
+}
+
+/// Wait until `done` is set or `grace` has passed; true if it was set.
+fn wait_for(done: &std::sync::atomic::AtomicBool, grace: std::time::Duration) -> bool {
+    use std::sync::atomic::Ordering;
+    let deadline = std::time::Instant::now() + grace;
+    while !done.load(Ordering::SeqCst) {
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    true
+}
+
+unsafe extern "system" fn close_handler(ctrl: u32) -> windows::core::BOOL {
+    if !ends_process(ctrl) {
+        // Not a closing event: the next handler (Ctrl+C's) gets it.
+        return windows::core::BOOL(0);
+    }
+    if let Some(stop) = CLOSE_STOP.get() {
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    wait_for(&CLEANUP_DONE, CLOSE_GRACE);
+    windows::core::BOOL(1)
+}
+
+/// On console close, logoff or shutdown, set `stop` at once (no second
+/// press) and keep the process alive until [`cleanup_done`] or the grace
+/// period. Install it after the Ctrl+C handler: Windows asks the most
+/// recently installed handler first.
+pub fn stop_on_console_close(
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> anyhow::Result<()> {
+    use windows::Win32::System::Console::SetConsoleCtrlHandler;
+    let _ = CLOSE_STOP.set(stop);
+    // SAFETY: `close_handler` is a plain function with the signature Windows
+    // expects, and only touches statics that live for the whole program.
+    unsafe { SetConsoleCtrlHandler(Some(close_handler), true)? };
+    Ok(())
+}
+
+/// The monitor's cleanup is finished: a waiting close handler may return
+/// (and Windows then ends the process).
+pub fn cleanup_done() {
+    CLEANUP_DONE.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Calls [`cleanup_done`] when dropped. Created before anything that needs
+/// cleaning up, it is dropped after all of it, on every exit path.
+pub struct CleanupGuard;
+
+impl Drop for CleanupGuard {
+    fn drop(&mut self) {
+        cleanup_done();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_closing_events_end_the_process() {
+        use windows::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT};
+        assert!(ends_process(2) && ends_process(5) && ends_process(6));
+        assert!(!ends_process(CTRL_C_EVENT) && !ends_process(CTRL_BREAK_EVENT));
+    }
+
+    #[test]
+    fn close_wait_returns_when_cleanup_is_done_or_the_grace_ends() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+        let done = AtomicBool::new(false);
+        let t = Instant::now();
+        assert!(!wait_for(&done, Duration::from_millis(60)));
+        assert!(t.elapsed() >= Duration::from_millis(60));
+        let done = std::sync::Arc::new(AtomicBool::new(false));
+        let d = std::sync::Arc::clone(&done);
+        let h = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            d.store(true, Ordering::SeqCst);
+        });
+        assert!(wait_for(&done, Duration::from_secs(5)));
+        h.join().unwrap();
+    }
 
     #[test]
     fn self_usage_reads_this_process() {

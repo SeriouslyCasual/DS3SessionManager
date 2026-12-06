@@ -10,13 +10,14 @@
 //! | mode | Steam's relay flag | Steam's remote address | where the packets go |
 //! |------|--------------------|------------------------|----------------------|
 //! | E1   | **yes**            | a public, non-relay address (no packets go there) | one relay endpoint, never named |
-//! | E2   | **no**             | a relay endpoint       | that endpoint carries our sends and the STUN replies; the player's traffic arrives **wrapped from another relay endpoint**, on the same relay host or a different one |
+//! | E2   | **no**             | a relay endpoint       | that endpoint carries this PC's sends and the STUN replies; the player's traffic arrives **wrapped from another relay endpoint**, on the same relay host or a different one |
 //!
-//! The E2 layout fits two relay allocations, one per player: we send
-//! unwrapped to the other player's allocation (which Steam then reports as
-//! an ordinary address), and their traffic reaches us through our own
-//! allocation, wrapped. The two can sit on different relay hosts (seen in
-//! the relay tests: `:4379` on one Seattle host, `:4380` on another), and
+//! The E2 layout fits two relay allocations, one per player: this PC
+//! sends unwrapped to the other player's allocation (which Steam then
+//! reports as an ordinary address), and their traffic comes back through
+//! this PC's own allocation, wrapped. The two can sit on different relay
+//! hosts (seen in the relay tests: `:4379` on one Seattle host, `:4380` on
+//! another), and
 //! for distant players presumably at different relay sites.
 //!
 //! So Steam's flag alone isn't reliable, and in both modes some or all of
@@ -28,8 +29,8 @@
 //! `relay_evidence`), so their agreement can be measured:
 //!
 //! - **F**, Steam's flag: `using_relay`.
-//! - **P**, traffic asymmetry (no lists involved): Steam's remote carries our
-//!   game-rate sends but almost nothing back (only the ~2/s STUN replies),
+//! - **P**, traffic asymmetry (no lists involved): Steam's remote carries this
+//!   PC's game-rate sends but almost nothing back (only the ~2/s STUN replies),
 //!   while a relay address receives game-rate inbound traffic. A direct
 //!   peer sends its ~20/s back on the same endpoint. Never fires for a
 //!   remote on a private or other local address (relays are public, and a
@@ -50,8 +51,10 @@
 //! that no other peer claims and that looks like part of the session counts
 //! for it ([`relay_set`]): a relay address (lists or ASN) at game rate, on
 //! any host or site, that doesn't carry its own 56/68-byte checks.
-//! With several relayed peers nothing is attributed: their relay traffic
-//! can't be told apart without the packet contents. In E1 mode, where
+//! With several relayed peers this rate-based step attributes nothing; the
+//! monitor instead ties relay endpoints to each session exactly from the
+//! packet capture's relay headers and connectivity-check credentials
+//! (`pktcap.rs`, `PeerView::session_relays` in `monitor.rs`). In E1 mode, where
 //! Steam's remote carries no packets, [`pick`] also finds the busiest
 //! game-like endpoint on a relay address.
 //!
@@ -286,7 +289,7 @@ pub fn is_local_address(ip: Ipv4Addr) -> bool {
         || (a == 100 && (64..128).contains(&b))
 }
 
-/// Detector P: Steam's remote carries our game-rate sends but almost nothing
+/// Detector P: Steam's remote carries this PC's game-rate sends but almost nothing
 /// back, while a relay address receives game-rate inbound traffic.
 /// `claimed` holds endpoints Steam reports for, or ds3sm attributed to,
 /// *other* peers, which never count as that other endpoint.
@@ -299,7 +302,7 @@ pub fn is_local_address(ip: Ipv4Addr) -> bool {
 ///
 /// A remote on a local address never fires P. On a LAN, after Steam returns
 /// from its TCP fallback (E3), the peer can answer from a sibling socket:
-/// our sends go to `:49908` while its ~15/s arrive from `:49909` on the same
+/// this PC's sends go to `:49908` while its ~15/s arrive from `:49909` on the same
 /// host. That's the same asymmetry as a relay, but no relay is involved.
 pub fn pattern(
     remote: SocketAddrV4,
@@ -515,7 +518,7 @@ mod tests {
 
     #[test]
     fn pattern_fires_on_asymmetry_same_host_or_not() {
-        // E2 layout: Steam reports :4379 (our sends, ~2/s replies back); the
+        // E2 layout: Steam reports :4379 (this PC's sends, ~2/s replies back); the
         // other player's traffic arrives wrapped on :4380.
         let reported = ep(134, 4379);
         for wrapped in [ep(134, 4380), ep(148, 4380), ep(9, 27050)] {
@@ -582,7 +585,7 @@ mod tests {
 
     #[test]
     fn pattern_ignores_lan_peer_answering_from_a_sibling_port() {
-        // E3, after the TCP fallback ended: we send ~34/s to Steam's remote
+        // E3, after the TCP fallback ended: this PC sends ~34/s to Steam's remote
         // :49908 and get only the ~2/s STUN replies there, while the peer's
         // ~15/s arrive from :49909 on the same LAN host.
         let lan = |port| SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 15), port);

@@ -27,9 +27,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 
 use crate::MonitorArgs;
+use crate::baseline::{self, Prober, Recent, Target as ProbeTarget, Verdict};
+use crate::config;
+use crate::enforce::{self, Enforcer};
 use crate::estats;
 use crate::etw::{self, ByteOrder};
+use crate::firewall::Target;
 use crate::geo::{self, AsnDb, GeoDb, GeoInfo, LatLon, NetKind};
+use crate::history::{self, History, Prior};
 use crate::jitter::StreamJitter;
 use crate::model::{P2PState, Provenance, RttSample, RttSource, SteamId};
 use crate::netclass::{self, ExitIndex, NetLists, Ranges};
@@ -45,6 +50,10 @@ use crate::valve::{self, VALVE_ASN};
 use crate::valve_data::Pop;
 use crate::win;
 
+// Optional parts of the main loop (`monitor/hooks.rs`).
+mod hooks;
+use hooks::{GameHook, GamePeer};
+
 /// Current wall-clock time in Unix nanoseconds. If the clock is somehow
 /// before 1970, `duration_since` fails and the function falls back to 0 rather than
 /// crashing.
@@ -53,6 +62,19 @@ fn now_ns() -> i128 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos() as i128)
         .unwrap_or(0)
+}
+
+/// When the City database in use isn't GeoLite2 and GeoLite2 isn't there,
+/// say where a more accurate one comes from (GeoLite2 needs the user's own
+/// free MaxMind account).
+fn geolite_hint(used: &Path) {
+    if used != Path::new(geo::GEOLITE_CITY) && !Path::new(geo::GEOLITE_CITY).exists() {
+        println!(
+            "note: using {}. For more accurate locations, download MaxMind's free GeoLite2 City (maxmind.com, free account) and save it as {}",
+            used.display(),
+            geo::GEOLITE_CITY
+        );
+    }
 }
 
 /// `ds3sm probe`: check each prerequisite in turn and print what was found.
@@ -65,8 +87,11 @@ pub fn probe(geo_path: &Path, asn_path: &Path) -> Result<()> {
         Some(pid) => println!("  {}: running (pid {pid})", win::DS3_EXE),
         None => println!("  {}: not running", win::DS3_EXE),
     }
-    match GeoDb::open(geo_path) {
-        Ok(_) => println!("  GeoIP database: {}", geo_path.display()),
+    match GeoDb::open_default_or(geo_path) {
+        Ok((_, used)) => {
+            println!("  GeoIP database: {}", used.display());
+            geolite_hint(&used);
+        }
         Err(e) => println!("  GeoIP database: unavailable ({e:#})"),
     }
     let asndb = match AsnDb::open(asn_path) {
@@ -88,8 +113,18 @@ pub fn probe(geo_path: &Path, asn_path: &Path) -> Result<()> {
             println!("  Steam: ok, local id {}", s.local_id());
             let coplay = s.coplay_list();
             println!("  coplay list: {} entries", coplay.len());
-            let peers = s.active_peers();
+            let blocked = s.blocked_list();
+            let (peers, offlist) = s.active_peers_with(&blocked);
+            println!("  blocked accounts on Steam: {}", blocked.len());
             println!("  active/connecting P2P sessions: {}", peers.len());
+            for id in &offlist {
+                let b = if blocked.contains(id) {
+                    " (blocked)"
+                } else {
+                    ""
+                };
+                println!("    {id}{b}: has a session but is not on the coplay list");
+            }
             any_peer = !peers.is_empty();
             peer_ips.extend(
                 peers
@@ -156,9 +191,8 @@ pub fn probe(geo_path: &Path, asn_path: &Path) -> Result<()> {
 /// is by IP only, so a different port than Steam reports still shows up.
 ///
 /// It also lists **steam.exe's busiest UDP endpoints** from the same sample.
-/// For a relayed session, Steam reports the peer's own public address, but the
-/// packets actually go to a Valve relay server; this list shows which one,
-/// and the packet sizes Steam uses on that path.
+/// For a relayed session the packets go to a Valve relay server; this list
+/// shows which one, and the packet sizes Steam uses on that path.
 fn peer_traffic_by_process(
     t: &etw::UdpTrace,
     bo: ByteOrder,
@@ -270,6 +304,11 @@ struct Traffic {
     last_in_ns: i128,
     /// First received packet (when an inbound stream started), ns.
     first_in_ns: i128,
+    /// Last packet either way, and when the endpoint last became active
+    /// after being idle for `IDLE_NS` (relay endpoints are reused: G3's
+    /// unnamed relay had carried another session 5 min earlier).
+    last_any_ns: i128,
+    active_since_ns: i128,
     /// Largest gap between received packets, ns (a stall indicator).
     max_gap_in_ns: i128,
     /// Timestamps for the packets/second columns.
@@ -313,6 +352,47 @@ fn ep_rates(
         })
 }
 
+/// When an endpoint last became active after being idle, over both maps.
+fn ep_active_since(
+    ep: &SocketAddrV4,
+    traffic: &HashMap<SocketAddrV4, Traffic>,
+    side: &SteamSide,
+) -> Option<i128> {
+    [traffic.get(ep), side.traffic.get(ep)]
+        .into_iter()
+        .flatten()
+        .filter(|tr| tr.active_since_ns != 0)
+        .map(|tr| tr.active_since_ns)
+        .max()
+}
+
+/// The relay endpoint of a session Steam calls relayed without naming its
+/// relay (it reports a non-relay address; G3: 347 checks at
+/// about 224 ms credited to nobody). Credited only when exactly one of the
+/// unclaimed relay endpoints `candidates` (with when each became active)
+/// started within `TIMED_WINDOW_NS` of the session's `start`, no other
+/// session started in that window (`other_starts`), and `TIMED_SETTLE_NS`
+/// has passed. Two sessions starting together get nothing.
+fn timed_relay(
+    start: i128,
+    other_starts: &[i128],
+    candidates: &[(SocketAddrV4, i128)],
+    t: i128,
+) -> Option<SocketAddrV4> {
+    let near = |x: i128| (x - start).abs() <= TIMED_WINDOW_NS;
+    if t - start < TIMED_SETTLE_NS || other_starts.iter().any(|s| near(*s)) {
+        return None;
+    }
+    match candidates
+        .iter()
+        .filter(|(_, since)| near(*since))
+        .collect::<Vec<_>>()[..]
+    {
+        [(ep, _)] => Some(*ep),
+        _ => None,
+    }
+}
+
 /// An endpoint's inbound stream jitter. Its packets can sit in either map
 /// (they move when a relay is attributed), so the entry that received the
 /// tracked stream most recently wins.
@@ -332,24 +412,201 @@ fn ep_jitter<'a>(
 /// A peer's inbound jitter: that of its busiest inbound endpoint. For a
 /// relayed peer in mode A that's the wrapped relay port carrying the
 /// player's traffic, not Steam's remote (which only returns STUN replies).
+/// A stream whose dominant size is the check reply (`reply_size`) is
+/// Steam's own once-a-second check answers, not the game's stream, so it
+/// gives no jitter (G2: 321 ms on a player whose game data never arrived).
 fn peer_jitter(
     eps: &[SocketAddrV4],
     traffic: &HashMap<SocketAddrV4, Traffic>,
     side: &SteamSide,
     t_now: i128,
+    reply_size: u32,
 ) -> Option<f64> {
     eps.iter()
         .filter_map(|e| {
-            ep_jitter(e, traffic, side).map(|j| (ep_rates(e, traffic, side, t_now).0, j))
+            ep_jitter(e, traffic, side)
+                .filter(|j| j.size() != Some(reply_size))
+                .map(|j| (ep_rates(e, traffic, side, t_now).0, j))
         })
         .max_by(|a, b| a.0.total_cmp(&b.0))
         .and_then(|(_, j)| j.jitter_ms())
 }
 
-/// An endpoint for display: relay addresses are Valve's and shown; anything
-/// else may be a player's address and is hidden.
+/// One player's packets as relays forwarded them (see
+/// `PeerView::wrapped_in`), keyed by the address the relay header names.
+#[derive(Default)]
+struct WrappedStream {
+    rate: RateWindow,
+    jit: StreamJitter,
+    last_ns: i128,
+    /// The source address from the relay header (the newest one).
+    from: Option<SocketAddrV4>,
+    /// Running totals and the largest gap between packets, for the log.
+    pkts: u64,
+    bytes: u64,
+    max_gap_ns: i128,
+}
+
+/// How recent the wrapped stream must be to stand for the player's rate and
+/// jitter (the capture delivers within ~1 s).
+const WRAPPED_FRESH_NS: i128 = 3_000_000_000;
+/// How long a wrapped stream nobody claims yet is kept. Every wrapped-only
+/// player in G1 and G2 was linked 19.5–23.5 s after the session went active
+/// (the timing rule's settle time); until then its packets wait here.
+const WRAPPED_UNOWNED_KEEP_NS: i128 = 60_000_000_000;
+/// Packets/second at which a player's own endpoint carries its game stream
+/// (the game sends 12–60 a second; checks come about once a second).
+const OWN_GAME_PPS: f64 = 5.0;
+/// An endpoint silent this long and then busy again started a new use.
+const IDLE_NS: i128 = 5_000_000_000;
+/// An unnamed relay endpoint is credited to a session only if it became
+/// active within this long of the session's start (Steam is polled every
+/// 0.5 s; the first check answer takes one round trip)...
+const TIMED_WINDOW_NS: i128 = 1_500_000_000;
+/// ...and only after this long, so a competing session that started in the
+/// same window has had time to show up.
+const TIMED_SETTLE_NS: i128 = 10_000_000_000;
+
+impl WrappedStream {
+    fn observe(&mut self, from: SocketAddrV4, size: u32, t_ns: i128) {
+        if self.pkts > 0 {
+            self.max_gap_ns = self.max_gap_ns.max(t_ns - self.last_ns);
+        }
+        self.rate.push(t_ns);
+        self.jit.observe(size, t_ns);
+        self.last_ns = self.last_ns.max(t_ns);
+        self.from = Some(from);
+        self.pkts += 1;
+        self.bytes += u64::from(size);
+    }
+
+    fn fresh(&self, t_now: i128) -> bool {
+        self.pkts > 0 && t_now - self.last_ns <= WRAPPED_FRESH_NS
+    }
+
+    /// (packets/s in, jitter) while the stream is fresh.
+    fn reading(&self, t_now: i128) -> Option<(f64, Option<f64>)> {
+        self.fresh(t_now)
+            .then(|| (self.rate.rate(t_now), self.jit.jitter_ms()))
+    }
+
+    /// The log row for this stream (`player_wrapped`; `owner` None while no
+    /// player claims the address, so a stream that never gets matched still
+    /// shows up in the run file).
+    fn row(&self, owner: Option<SteamId>, t: i128) -> Option<TrafficRow> {
+        Some(TrafficRow {
+            t_ns: t,
+            steam_id: owner,
+            remote: self.from?,
+            role: "player_wrapped",
+            pps_in: self.rate.rate(t),
+            pps_out: 0.0,
+            pkts_in: self.pkts,
+            pkts_out: 0,
+            bytes_in: self.bytes,
+            bytes_out: 0,
+            payload: None,
+            max_gap_in_ms: self.max_gap_ns as f64 / 1e6,
+            jit_in: stream_stats(&self.jit, t),
+            jit_out: None,
+            stun: Default::default(),
+        })
+    }
+}
+
+/// Credit one wrapped packet: to the player whose address it is, else to a
+/// stream waiting for that address to be linked. When the player is known,
+/// a waiting stream for the address is handed over (unless the player's own
+/// stream is already running), so the packets from before the link count.
+fn credit_wrapped(
+    peers: &mut HashMap<SteamId, PeerView>,
+    unowned: &mut HashMap<SocketAddrV4, WrappedStream>,
+    player: SocketAddrV4,
+    size: u32,
+    t_ns: i128,
+) -> Option<SteamId> {
+    let owner = peer_with_ip(peers, *player.ip());
+    match owner.and_then(|id| peers.get_mut(&id)) {
+        Some(v) => {
+            // Every waiting stream from the address goes (a player can move
+            // to another port before the link, G3); the newest is kept.
+            let ports: Vec<SocketAddrV4> = unowned
+                .keys()
+                .filter(|e| e.ip() == player.ip())
+                .copied()
+                .collect();
+            let newest = ports
+                .into_iter()
+                .filter_map(|e| unowned.remove(&e))
+                .max_by_key(|w| w.last_ns);
+            if let Some(waiting) = newest
+                && !v.wrapped_in.fresh(t_ns)
+            {
+                v.wrapped_in = waiting;
+            }
+            v.wrapped_in.observe(player, size, t_ns);
+        }
+        None => unowned
+            .entry(player)
+            .or_default()
+            .observe(player, size, t_ns),
+    }
+    owner
+}
+
+/// Log every fresh wrapped stream: each player's, then the unclaimed ones.
+fn log_wrapped(
+    peers: &HashMap<SteamId, PeerView>,
+    unowned: &mut HashMap<SocketAddrV4, WrappedStream>,
+    store: &Store,
+    t: i128,
+) -> Result<()> {
+    for (id, v) in peers {
+        if v.wrapped_in.fresh(t)
+            && let Some(r) = v.wrapped_in.row(Some(*id), t)
+        {
+            store.insert_traffic(&r)?;
+        }
+    }
+    unowned.retain(|_, w| t - w.last_ns <= WRAPPED_UNOWNED_KEEP_NS);
+    for w in unowned.values().filter(|w| w.fresh(t)) {
+        if let Some(r) = w.row(None, t) {
+            store.insert_traffic(&r)?;
+        }
+    }
+    Ok(())
+}
+
+/// A player's packets/second in and out over all their endpoints, with the
+/// per-player wrapped stream standing in when it is larger (a shared relay
+/// endpoint). `None` when no endpoint is known yet.
+fn peer_pps(
+    v: &PeerView,
+    traffic: &HashMap<SocketAddrV4, Traffic>,
+    side: &SteamSide,
+    t_now: i128,
+) -> (Option<f64>, Option<f64>) {
+    let eps = v.endpoints();
+    let (mut pin, pout) = if eps.is_empty() {
+        (None, None)
+    } else {
+        let (i, o) = eps.iter().fold((0.0, 0.0), |(i, o), e| {
+            let (a, b) = ep_rates(e, traffic, side, t_now);
+            (i + a, o + b)
+        });
+        (Some(i), Some(o))
+    };
+    if let Some((rate, _)) = v.wrapped_in.reading(t_now) {
+        pin = Some(pin.unwrap_or(0.0).max(rate));
+    }
+    (pin, pout)
+}
+
+/// An endpoint for display: relay addresses are Valve's and always shown;
+/// anything else may be a player's address and is hidden.
 fn show_ep(ep: SocketAddrV4, is_relay: bool) -> String {
-    if is_relay {
+    let shown = is_relay;
+    if shown {
         ep.to_string()
     } else {
         "(hidden)".into()
@@ -359,10 +616,57 @@ fn show_ep(ep: SocketAddrV4, is_relay: bool) -> String {
 /// Everything the monitor remembers about one peer between polls.
 struct PeerView {
     persona: Option<String>,
+    /// This account has blocked the player on Steam (`Steam::i_blocked`).
+    /// Shown as `B` in the status column and logged as a `blocked_by_me`
+    /// event whenever it changes.
+    blocked: bool,
+    /// The player is on ds3sm's local block list (`history.rs`), with the
+    /// note given; enforced like a Steam block.
+    local_block: Option<String>,
+    /// Player history from earlier sessions (None for a first meeting),
+    /// fetched when the current session started.
+    prior: Option<Prior>,
+    /// Values already written to the history this session (kind, value),
+    /// so each is written once.
+    hist_noted: HashSet<(&'static str, String)>,
+    /// Firewall rules in force against this player (`enforce.rs`).
+    enforced: usize,
+    /// When the current session started (first connecting or active poll).
+    session_start: Option<i128>,
+    /// The newest session start, kept after the session ends (for
+    /// `timed_relay`'s "no other session started then").
+    last_session_start: Option<i128>,
+    /// This session's relay endpoint found by `timed_relay`.
+    timed_relay: Option<SocketAddrV4>,
+    /// Relay endpoints tied to this player's current session by the packets
+    /// themselves (`pktcap.rs`): a relay that forwards packets wrapped with
+    /// the linked source address, or answers with this session's credential.
+    /// Exact even with several relayed players, and available ~2 s into a
+    /// session (T5/T6), long before the relay step's rate-based
+    /// attribution. Cleared when the session ends.
+    session_relays: Vec<SocketAddrV4>,
+    /// The player's packets as relays forwarded them (`pktcap::Seen::
+    /// Wrapped`), counted per player even when one relay endpoint carries
+    /// several players (G1: one port carried 7). Gives the row's rate and
+    /// jitter when the relay endpoint can't be attributed to one player.
+    wrapped_in: WrappedStream,
     state: P2PState,
     rtt: Rolling,
     /// The **player's** estimated location (never a relay's; see `relay_geo`).
     geo: Option<GeoInfo>,
+    /// The second database's answer, kept only when it disagrees
+    /// (`geo::disagree`): the place is uncertain.
+    geo_alt: Option<GeoInfo>,
+    /// The optional hook's state for this player (`hooks::GamePeer`), reset
+    /// when the session ends.
+    game: GamePeer,
+    /// Kernel time of the newest RTT sample credited to this player (for
+    /// the "several players stalled at once" check).
+    last_rtt_ns: i128,
+    /// Lowest exact RTT seen for the current address (reset by [`locate`]).
+    /// The ping-based distance cap uses it, so the cap only ever tightens
+    /// instead of following the sliding window up and down.
+    min_exact_ms: Option<f64>,
     /// The address `geo` was looked up for, so a change triggers a new lookup
     /// and a relay address taken for the player can be recognised.
     geo_ip: Option<Ipv4Addr>,
@@ -395,8 +699,8 @@ struct PeerView {
     /// Steam's remote when the current relay episode started (a change
     /// starts a new episode for `playerip`).
     relay_remote: Option<SocketAddrV4>,
-    /// The player's location link (`playerip.rs`), and the direct endpoint
-    /// counted for it, if any.
+    /// The player's linked address (`playerip.rs`), used for the location
+    /// lookup, and the endpoint counted for its rates and jitter.
     player_link: Option<playerip::Link>,
     player_ep: Option<SocketAddrV4>,
     /// Another live player reports the same remote (two relayed players on
@@ -419,6 +723,26 @@ struct PeerView {
     /// The direct path's lowest ping is far above the fiber bound for the
     /// database distance (`netclass::inflated`).
     inflated: bool,
+    /// The two directions take different paths (`one_sided`), once the
+    /// rates have shown it for `ONE_SIDED_HOLD`.
+    one_sided: Option<OneSided>,
+    /// What the rates show now and since when, before it counts.
+    one_sided_seen: Option<(OneSided, i128)>,
+}
+
+/// A session whose two directions take different paths (Russia R0,
+/// 2026-11-29; Brazil session 1): one side's packets go straight to the
+/// other, the other side's go through a relay, because one network drops
+/// packets it didn't ask for. Each player's own ping then times a different
+/// loop (R0: 242 ms direct at the other player's end, 272 ms relayed here), and
+/// the side on the faster path is seen sooner by the other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OneSided {
+    /// Their packets arrive straight from their address; this PC's go
+    /// through a relay.
+    TheirsDirect,
+    /// This PC's packets go straight to them; theirs arrive through a relay.
+    YoursDirect,
 }
 
 /// Steam's TCP fallback connection to a peer, with statistics collection on.
@@ -472,8 +796,110 @@ struct RelayCtx<'a> {
     detectors: Detectors,
     asn: Option<&'a AsnDb>,
     geodb: Option<&'a GeoDb>,
+    /// The other City database, for a second opinion (`geo::disagree`).
+    geodb2: Option<&'a GeoDb>,
+    /// Short names of the two databases, for the table.
+    geo_labels: (&'static str, &'static str),
     home: Option<LatLon>,
     lists: &'a NetLists,
+}
+
+/// Where the home location came from (for the table and the run's meta).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum HomeSource {
+    Flags,
+    Config,
+    /// From this PC's public address in GeoIP, with the database's radius.
+    Estimate(Option<u16>),
+    /// This PC's public address is on a listed VPN, datacenter or satellite
+    /// network, so GeoIP would place the exit, not the PC (Middle East
+    /// session: a Surfshark exit gave false `infl+` warnings). No estimate.
+    OwnNetwork(NetKind),
+    Unknown,
+}
+
+impl HomeSource {
+    fn log_name(self) -> &'static str {
+        match self {
+            HomeSource::Flags => "flags",
+            HomeSource::Config => "config",
+            HomeSource::Estimate(_) => "ip_estimate",
+            HomeSource::OwnNetwork(_) => "own_network",
+            HomeSource::Unknown => "unknown",
+        }
+    }
+
+    fn text(self) -> String {
+        match self {
+            HomeSource::Flags => "home: from --home-lat/--home-lon".into(),
+            HomeSource::Config => format!("home: from {} (exact)", config::FILE_NAME),
+            HomeSource::Estimate(r) => format!(
+                "home: estimated from your IP{}; set home_lat/home_lon in {} for exact km/bound/infl",
+                r.map_or(String::new(), |r| format!(" (within ~{r} km)")),
+                config::FILE_NAME
+            ),
+            HomeSource::OwnNetwork(k) => format!(
+                "home: unknown: your own address is on a {} network (a VPN?), so it doesn't show where you are; km/bound/infl left out. Set home_lat/home_lon in {}",
+                k.label(),
+                config::FILE_NAME
+            ),
+            HomeSource::Unknown => "home: unknown yet (km/bound/infl need it)".into(),
+        }
+    }
+}
+
+/// A second Ctrl+C within this long stops the monitor.
+const CTRLC_WINDOW_MS: u64 = 3_000;
+
+/// Whether a Ctrl+C at `now_ms` confirms one at `prev_ms` (0 = none yet).
+fn ctrlc_confirms(prev_ms: u64, now_ms: u64) -> bool {
+    prev_ms > 0 && now_ms.saturating_sub(prev_ms) <= CTRLC_WINDOW_MS
+}
+
+/// Two or more players stalling at the same moment (B1).
+struct Stall {
+    at: i128,
+    n: usize,
+    verdict: Verdict,
+    active: bool,
+}
+
+/// A player stalls when no RTT sample has come for longer than this while
+/// samples were arriving before (ETW delivers in ~1 s batches, so less
+/// would flag every batch delay).
+const STALL_NS: i128 = 2_500_000_000;
+/// ...and had a sample within this long (a session that went quiet for good
+/// isn't "stalling").
+const STALL_RECENT_NS: i128 = 15_000_000_000;
+
+/// The live players whose RTT samples just stopped.
+fn stalled_peers(peers: &HashMap<SteamId, PeerView>, current: &[SteamId], t: i128) -> Vec<SteamId> {
+    current
+        .iter()
+        .filter(|id| {
+            peers.get(id).is_some_and(|v| {
+                let gap = t - v.last_rtt_ns;
+                v.state.active && v.last_rtt_ns > 0 && gap > STALL_NS && gap < STALL_RECENT_NS
+            })
+        })
+        .copied()
+        .collect()
+}
+
+/// The Valve relay Steam talks to on its STUN port (most packets in): the
+/// relay the baseline probes, so it measures the same path Steam uses.
+fn steam_stun_relay(
+    traffic: &HashMap<SocketAddrV4, Traffic>,
+    side: &SteamSide,
+) -> Option<Ipv4Addr> {
+    traffic
+        .iter()
+        .chain(side.traffic.iter())
+        .filter(|(ep, tr)| {
+            ep.port() == baseline::STUN_PORT && valve::is_relay_address(*ep.ip()) && tr.pkts_in > 0
+        })
+        .max_by_key(|(_, tr)| tr.pkts_in)
+        .map(|(ep, _)| *ep.ip())
 }
 
 impl RelayCtx<'_> {
@@ -491,9 +917,23 @@ impl PeerView {
     fn new(state: P2PState, window: usize) -> Self {
         Self {
             persona: None,
+            blocked: false,
+            local_block: None,
+            prior: None,
+            hist_noted: HashSet::new(),
+            enforced: 0,
+            session_start: None,
+            last_session_start: None,
+            timed_relay: None,
+            session_relays: Vec::new(),
+            wrapped_in: WrappedStream::default(),
             state,
             rtt: Rolling::new(window),
             geo: None,
+            geo_alt: None,
+            game: GamePeer::default(),
+            last_rtt_ns: 0,
+            min_exact_ms: None,
             geo_ip: None,
             distance_km: None,
             bound_ms: None,
@@ -516,6 +956,8 @@ impl PeerView {
             net_kind: None,
             shared_exit: None,
             inflated: false,
+            one_sided: None,
+            one_sided_seen: None,
         }
     }
 
@@ -560,21 +1002,38 @@ impl PeerView {
 //      the loop can finish cleanly and record a final "stop" event.
 //   2. Open the run database and record metadata (version, label, settings).
 //   3. Open the GeoIP database (optional: warn and carry on without it).
-//   4. Wait for the game to start (no handle to the game is ever opened).
+//   4. Wait for the game to start (nothing touches the game).
 //   5. Connect to Steam.
 //   6. Start ETW, calibrate the byte order, tell the trace which PID to watch.
 //   7. Loop until Ctrl+C (see the numbered steps inside the loop).
 pub fn run(args: MonitorArgs) -> Result<()> {
+    // Declared first, so it is dropped last: after the firewall rules and the
+    // run file are cleaned up, on every exit path, a console close may end
+    // the process (`win::stop_on_console_close`).
+    let _cleanup = win::CleanupGuard;
     // Step 1. The inner `{ }` block allows shadowing `stop` with a clone that
     // moves into the handler closure, while the outer `stop` stays usable here.
     // Make cmd.exe understand the table's clear-screen codes (see win.rs).
     win::enable_ansi();
+    // Ctrl+C twice within 3 s stops: a single stray press (copying text in
+    // the console, say) doesn't end a long run. The first press is shown
+    // above the table. Closing the console window (or logoff, shutdown)
+    // stops at once instead: Windows allows only a few seconds.
     let stop = Arc::new(AtomicBool::new(false));
+    let armed_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
     {
-        let stop = Arc::clone(&stop);
-        ctrlc::set_handler(move || stop.store(true, Ordering::SeqCst))
-            .context("installing Ctrl+C handler")?;
+        let (stop, armed) = (Arc::clone(&stop), Arc::clone(&armed_ms));
+        ctrlc::set_handler(move || {
+            let now = (now_ns() / 1_000_000) as u64;
+            let prev = armed.swap(now, Ordering::SeqCst);
+            if ctrlc_confirms(prev, now) {
+                stop.store(true, Ordering::SeqCst);
+            }
+        })
+        .context("installing Ctrl+C handler")?;
     }
+    win::stop_on_console_close(Arc::clone(&stop))
+        .context("installing the console close handler")?;
 
     // Step 2. `unwrap_or_else` only builds the default path when `--db` wasn't
     // given. `env!("CARGO_PKG_VERSION")` is filled in at compile time from
@@ -591,16 +1050,42 @@ pub fn run(args: MonitorArgs) -> Result<()> {
     store.set_meta("reply_size", &args.reply_size.to_string())?;
 
     // Step 3. `{e:#}` prints the error together with its context chain.
-    let geodb = match GeoDb::open(&args.geo) {
-        Ok(g) => Some(g),
+    let (geodb, geo_used) = match GeoDb::open_default_or(&args.geo) {
+        Ok((g, used)) => {
+            geolite_hint(&used);
+            if let Some(f) = used.file_name() {
+                store.set_meta("geo_db", &f.to_string_lossy())?;
+            }
+            (Some(g), Some(used))
+        }
         Err(e) => {
             eprintln!("warning: GeoIP disabled: {e:#}");
-            None
+            (None, None)
         }
     };
+    // A second City database, when both are present, for a second opinion
+    // on each player's place (G1: the databases put one player in different
+    // countries).
+    let geodb2 = geo_used
+        .as_deref()
+        .and_then(geo::second_city)
+        .and_then(|p| GeoDb::open(p).ok().map(|g| (g, geo::db_label(p))));
+    let geo_labels = (
+        geo_used.as_deref().map_or("GeoIP", geo::db_label),
+        geodb2.as_ref().map_or("", |g| g.1),
+    );
+    store.set_meta("geo_db2", geo_labels.1)?;
+    // Home: the flags, else ds3sm.toml, else estimated from this PC's public
+    // address once the first STUN answer arrives (`baseline.rs`).
+    let mut home_src = HomeSource::Unknown;
     let home = match (args.home_lat, args.home_lon) {
-        (Some(lat), Some(lon)) => Some(LatLon { lat, lon }),
-        _ => None,
+        (Some(lat), Some(lon)) => {
+            home_src = HomeSource::Flags;
+            Some(LatLon { lat, lon })
+        }
+        _ => config::load()
+            .home
+            .inspect(|_| home_src = HomeSource::Config),
     };
     // Optional ASN database (relay detector A). Without it, A is logged as "?".
     let asndb = match AsnDb::open(&args.asn) {
@@ -612,11 +1097,6 @@ pub fn run(args: MonitorArgs) -> Result<()> {
     };
     store.set_meta("relay_detect", &args.relay_detect.to_string())?;
     store.set_meta("asn_db", if asndb.is_some() { "yes" } else { "no" })?;
-    if geodb.is_some()
-        && let Some(f) = args.geo.file_name()
-    {
-        store.set_meta("geo_db", &f.to_string_lossy())?;
-    }
     // Optional published VPN and datacenter lists (X4BNet lists_vpn).
     let load_list = |path: &std::path::Path, what: &str| match Ranges::load(path) {
         Ok(r) => Some(r),
@@ -650,13 +1130,38 @@ pub fn run(args: MonitorArgs) -> Result<()> {
         }
     };
     store.set_meta("exit_index", if exits.is_some() { "on" } else { "off" })?;
-    let ctx = RelayCtx {
+    // Player history and the local block list (`history.rs`).
+    let mut hist = if args.no_history {
+        None
+    } else {
+        match History::open(&args.players_db) {
+            Ok(h) => Some(h),
+            Err(e) => {
+                eprintln!("note: player history off: {e:#}");
+                None
+            }
+        }
+    };
+    store.set_meta("history", if hist.is_some() { "on" } else { "off" })?;
+    let mut last_block_reload = Instant::now();
+    let mut ctx = RelayCtx {
         detectors: args.relay_detect,
         asn: asndb.as_ref(),
         geodb: geodb.as_ref(),
+        geodb2: geodb2.as_ref().map(|g| &g.0),
+        geo_labels,
         home,
         lists: &lists,
     };
+    // Your own connection (`baseline.rs`): continuous unless --no-baseline;
+    // a single STUN request when only the home estimate is needed.
+    let continuous = !args.no_baseline;
+    let mut prober = (continuous || home.is_none()).then(|| Prober::start(continuous));
+    store.set_meta("baseline", if continuous { "on" } else { "off" })?;
+    store.set_meta("home_source", home_src.log_name())?;
+    let mut base: HashMap<ProbeTarget, Recent> = HashMap::new();
+    let mut last_base_log = Instant::now();
+    let mut stall: Option<Stall> = None;
 
     // Step 4. `loop` with `break value` makes the loop itself an expression
     // that produces the PID.
@@ -729,11 +1234,50 @@ pub fn run(args: MonitorArgs) -> Result<()> {
     if tcp_paths.is_some() {
         store.set_meta("tcp_fallback", "on")?;
     }
-    // Location links for relayed players (`playerip.rs`): sightings from ETW,
-    // plus relay wrapper headers and check credentials (`pktcap.rs`, on
-    // unless `--no-relay-header`).
+    // Location links for relayed players (`playerip.rs`): ETW timing, plus
+    // relay wrapper headers (`pktcap.rs`, on unless `--no-relay-header`).
     let mut players = playerip::Matcher::default();
     let mut hdr = RelayHeader::new(!args.no_relay_header && trace.is_some(), &store)?;
+    // Steam-block enforcement (`enforce.rs`), on unless `--no-enforce`;
+    // firewall rules need an elevated terminal. Rules an earlier run left
+    // behind are removed whenever the terminal is elevated.
+    let mut enforcer = match enforce::start_mode(args.no_enforce, win::is_admin()) {
+        enforce::StartMode::Enforce => {
+            let (e, leftovers) = Enforcer::new(enforce::Netsh);
+            if leftovers {
+                store.event(now_ns(), "enforce_leftovers_removed", "")?;
+            }
+            store.set_meta("enforce", "on")?;
+            Some(e)
+        }
+        enforce::StartMode::ClearLeftovers => {
+            if enforce::Rules::clear(&mut enforce::Netsh) {
+                store.event(now_ns(), "enforce_leftovers_removed", "")?;
+            }
+            None
+        }
+        enforce::StartMode::Unelevated => {
+            if !args.no_enforce {
+                println!(
+                    "note: not elevated, so blocked players can't be enforced (firewall rules need admin)"
+                );
+            }
+            println!("{}", enforce::leftover_hint());
+            None
+        }
+    };
+
+    // Borderless window (`borderless.rs`), with `--borderless`.
+    let mut keeper = args.borderless.then(crate::borderless::Keeper::new);
+    store.set_meta("borderless", if keeper.is_some() { "on" } else { "off" })?;
+
+    let mut gview = GameHook::start(&args, &store)?;
+    // Accounts to ask Steam about beyond the coplay list (see
+    // `Steam::active_peers_with`): every blocked account (Steam's list and
+    // ds3sm's own), re-read every `BLOCKED_REFRESH`.
+    let mut watch: Vec<SteamId> = Vec::new();
+    let mut watch_at: Option<Instant> = None;
+    let mut offlist_logged: HashSet<SteamId> = HashSet::new();
 
     // Main loop. ETW events are drained every ~10 ms, but Steam is polled and
     // the table redrawn only every `interval` (default 500 ms). Packet
@@ -812,6 +1356,13 @@ pub fn run(args: MonitorArgs) -> Result<()> {
             }
         }
 
+        // 2b. Keep the window borderless (checked once a second).
+        if let Some(k) = keeper.as_mut()
+            && let Some((kind, detail)) = k.step(game_pid)
+        {
+            store.event(now_ns(), kind, &detail)?;
+        }
+
         // 3. Poll Steam.
         steam.run_callbacks();
         let t = now_ns();
@@ -821,7 +1372,21 @@ pub fn run(args: MonitorArgs) -> Result<()> {
         // step has decided whether that endpoint is the player or a relay.)
         // `or_insert_with(|| ...)` only builds the default `PeerView` when
         // the peer is new.
-        let active = steam.active_peers();
+        if watch_at.is_none_or(|w| w.elapsed() >= BLOCKED_REFRESH) {
+            watch_at = Some(Instant::now());
+            watch = steam.blocked_list();
+            if let Some(h) = hist.as_ref() {
+                watch.extend(h.block_list()?.into_iter().map(|b| b.steam_id));
+            }
+        }
+        let mut extra = watch.clone();
+        gview.extend_watch(&mut extra);
+        let (active, offlist) = steam.active_peers_with(&extra);
+        for id in &offlist {
+            if offlist_logged.insert(*id) {
+                store.event(t, "session_offlist", &id.to_string())?;
+            }
+        }
         for (id, st) in &active {
             let persona = steam.persona(*id);
             store.upsert_peer(*id, persona.as_deref(), t)?;
@@ -830,6 +1395,35 @@ pub fn run(args: MonitorArgs) -> Result<()> {
                 .or_insert_with(|| PeerView::new(st.clone(), args.window));
             if persona.is_some() {
                 view.persona = persona;
+            }
+            let local = hist
+                .as_ref()
+                .and_then(|h| h.blocked(*id))
+                .map(|b| b.note.clone());
+            if local != view.local_block {
+                store.event(t, "local_block", &format!("{id} {}", local.is_some() as u8))?;
+                view.local_block = local;
+            }
+            let blocked = steam.i_blocked(*id) || view.local_block.is_some();
+            if blocked != view.blocked {
+                view.blocked = blocked;
+                store.event(t, "blocked_by_me", &format!("{id} {}", blocked as u8))?;
+            }
+            if view.session_start.is_none() {
+                view.session_start = Some(t);
+                view.last_session_start = Some(t);
+                view.hist_noted.clear();
+                if let Some(h) = &hist {
+                    view.prior = h.begin_session(*id, t)?;
+                    if let Some(p) = &view.prior {
+                        store.event(t, "player_met_before", &format!("{id} {}", p.times_met))?;
+                    }
+                }
+            }
+            if let (Some(h), Some(p)) = (&hist, &view.persona)
+                && view.hist_noted.insert((history::STEAM_NAME, p.clone()))
+            {
+                h.note(*id, history::STEAM_NAME, p, t)?;
             }
             view.state = st.clone();
             if view.last_logged_state.as_ref() != Some(st) {
@@ -862,6 +1456,11 @@ pub fn run(args: MonitorArgs) -> Result<()> {
                 }
             }
             if !current.contains(id) {
+                view.session_start = None;
+                view.timed_relay = None;
+                view.session_relays.clear();
+                view.wrapped_in = WrappedStream::default();
+                view.game = GamePeer::default();
                 view.unseen_since = None;
                 view.unseen_logged = false;
                 view.on_tcp = false;
@@ -871,10 +1470,14 @@ pub fn run(args: MonitorArgs) -> Result<()> {
 
         // 3b. Two live players on one relay endpoint (see `shared_remote`).
         for (id, st) in &active {
-            let shared = st.remote.is_some_and(|r| reporters(&peers, r).len() > 1);
+            let sharers = st.remote.map(|r| reporters(&peers, r)).unwrap_or_default();
+            let shared = sharers.len() > 1;
             if let Some(v) = peers.get_mut(id)
                 && v.shared_remote != shared
             {
+                if shared {
+                    players.endpoint_shared(&sharers, t);
+                }
                 v.shared_remote = shared;
                 let kind = if shared {
                     "remote_shared"
@@ -912,6 +1515,104 @@ pub fn run(args: MonitorArgs) -> Result<()> {
             &store,
             t,
         )?;
+
+        // 4b'. Sessions whose two directions take different paths.
+        update_one_sided(&mut peers, &traffic, &side, &store, t)?;
+
+        // 4c. Enforce Steam blocks: every path to a blocked player, at once.
+        if let Some(enf) = enforcer.as_mut() {
+            // Relay data-port endpoints and their newest receive, for the
+            // fallback when the packets don't name the relay (`enforce.rs`).
+            let relay_rx: Vec<(SocketAddrV4, i128)> = traffic
+                .iter()
+                .chain(side.traffic.iter())
+                .filter(|(ep, _)| enforce::RELAY_DATA_PORTS.contains(&ep.port()))
+                .map(|(ep, tr)| (*ep, tr.last_in_ns))
+                .collect();
+            enforce_blocks(
+                enf,
+                &active,
+                &current,
+                &mut peers,
+                |id| steam.i_blocked(id) || hist.as_ref().is_some_and(|h| h.blocked(id).is_some()),
+                &relay_rx,
+                &ctx,
+                &store,
+                t,
+            )?;
+        }
+
+        // 4d. The optional hook's poll.
+        gview.poll(
+            &current,
+            |id| steam.i_blocked(id) || hist.as_ref().is_some_and(|h| h.blocked(id).is_some()),
+            &store,
+            t,
+        )?;
+
+        // 4e. Your own connection, and the home estimate (`baseline.rs`).
+        if let Some(pr) = prober.as_mut() {
+            if pr.relay().is_none()
+                && let Some(ip) = steam_stun_relay(&traffic, &side)
+            {
+                pr.set_relay(ip);
+                store.event(t, "baseline_relay", &ip.to_string())?;
+            }
+            while let Ok(msg) = pr.rx.try_recv() {
+                match msg {
+                    baseline::Msg::PublicIp(ip) => {
+                        // Used once, in memory: the address is never stored.
+                        // An address on a VPN, datacenter or satellite network
+                        // places the exit, not this PC: no estimate then.
+                        let own_kind = ctx.home.is_none().then(|| {
+                            let asn = ctx.asn.and_then(|db| db.lookup(IpAddr::V4(ip)));
+                            geo::classify(
+                                ip,
+                                asn.as_ref().map(|(n, org)| (*n, org.as_deref())),
+                                ctx.lists,
+                            )
+                        });
+                        if let Some(Some(k)) = own_kind {
+                            home_src = HomeSource::OwnNetwork(k);
+                            store.set_meta("home_source", home_src.log_name())?;
+                            store.event(t, "home_skipped", k.log_name())?;
+                        } else if ctx.home.is_none()
+                            && let Some(g) = ctx.geodb.and_then(|db| db.lookup(IpAddr::V4(ip)))
+                            && let Some(loc) = g.location
+                        {
+                            ctx.home = Some(loc);
+                            home_src = HomeSource::Estimate(g.accuracy_km);
+                            store.set_meta("home_source", home_src.log_name())?;
+                            store.event(
+                                t,
+                                "home_estimated",
+                                &g.accuracy_km
+                                    .map_or("-".into(), |a| format!("radius {a} km")),
+                            )?;
+                            // Locate everyone again with the home known.
+                            for v in peers.values_mut() {
+                                v.geo_ip = None;
+                                v.relay_ip = None;
+                            }
+                        }
+                    }
+                    baseline::Msg::Probe {
+                        target,
+                        t_ns,
+                        rtt_ms,
+                    } => base.entry(target).or_default().push(t_ns, rtt_ms),
+                }
+            }
+        }
+        if last_base_log.elapsed() >= Duration::from_secs(10) {
+            last_base_log = Instant::now();
+            for (tg, r) in &base {
+                let (n, lost, med, max) = r.stats_since(t - 10_000_000_000);
+                if n > 0 {
+                    store.insert_baseline(t, tg.as_str(), n, lost, med, max)?;
+                }
+            }
+        }
 
         // 5. Place the player, unless Steam's remote turned out to be a relay
         //    (then use the player's linked address, if any).
@@ -1013,6 +1714,61 @@ pub fn run(args: MonitorArgs) -> Result<()> {
             }
         }
 
+        // 5a2. Several players stalled at once: likely cause from the
+        //      baseline around that moment (re-judged while it lasts, as the
+        //      baseline probes arrive).
+        let stalled = stalled_peers(&peers, &current, t);
+        let judge = |base: &HashMap<ProbeTarget, Recent>, at: i128| {
+            let bad = |tg| {
+                base.get(&tg)
+                    .filter(|r| !r.is_empty())
+                    .map(|r| r.bad_near(at, 3_000_000_000))
+            };
+            baseline::verdict(bad(ProbeTarget::Router), bad(ProbeTarget::Relay))
+        };
+        if stalled.len() >= 2 {
+            match stall.as_mut() {
+                Some(s) if s.active => {
+                    s.n = s.n.max(stalled.len());
+                    s.verdict = judge(&base, s.at);
+                }
+                _ => {
+                    let v = judge(&base, t);
+                    store.event(
+                        t,
+                        "common_stall",
+                        &format!("{} {}", stalled.len(), v.log_name()),
+                    )?;
+                    stall = Some(Stall {
+                        at: t,
+                        n: stalled.len(),
+                        verdict: v,
+                        active: true,
+                    });
+                }
+            }
+        } else if let Some(s) = stall.as_mut()
+            && s.active
+        {
+            s.active = false;
+            s.verdict = judge(&base, s.at);
+            store.event(
+                t,
+                "common_stall_end",
+                &format!("{} {}", s.n, s.verdict.log_name()),
+            )?;
+        }
+
+        // 5b2. Player history: places, each written once per session; the
+        //      local block list re-read every 2 s so `ds3sm block` takes effect.
+        if let Some(h) = hist.as_mut() {
+            note_history(h, &current, &mut peers, t)?;
+            if last_block_reload.elapsed() >= Duration::from_secs(2) {
+                last_block_reload = Instant::now();
+                h.reload_blocks()?;
+            }
+        }
+
         // 5c. E8: ds3sm's own CPU and memory, and the system's CPU, every
         //     10 s (the first sample right away, as the baseline).
         if last_overhead_log.is_none_or(|l| l.elapsed() >= Duration::from_secs(10)) {
@@ -1030,6 +1786,7 @@ pub fn run(args: MonitorArgs) -> Result<()> {
         if last_traffic_log.elapsed() >= Duration::from_secs(5) {
             last_traffic_log = Instant::now();
             log_traffic(&traffic, &side, &by_endpoint, &peers, &matcher, &store, t)?;
+            log_wrapped(&peers, &mut hdr.unowned, &store, t)?;
             if let Some(tp) = &tcp_paths {
                 log_tcp_traffic(tp, &by_endpoint, &store, t)?;
             }
@@ -1047,15 +1804,40 @@ pub fn run(args: MonitorArgs) -> Result<()> {
                 trace.is_some(),
                 tcp_paths.as_ref(),
                 hdr.status(),
+                &gview,
+                &{
+                    let mut s = status_lines(home_src, &base, prober.as_ref(), stall.as_ref(), t);
+                    let armed = armed_ms.load(Ordering::SeqCst);
+                    if armed > 0 && (t / 1_000_000) as u64 - armed < CTRLC_WINDOW_MS {
+                        s.insert(
+                            0,
+                            "Ctrl+C pressed: press it again within 3 s to stop the run".into(),
+                        );
+                    }
+                    s
+                },
             );
         }
     }
+    // Firewall rules first: after a console close, Windows ends the process
+    // within a few seconds.
+    if let Some(enf) = enforcer.as_mut() {
+        enf.finish();
+    }
+    gview.finish(&store, now_ns())?;
     if let Some(d) = trace.as_ref().and_then(|t| t.tcp_diag.as_ref()) {
         store.event(now_ns(), "etw_tcp_diag", &d.summary())?;
     }
     hdr.finish(&store)?;
     store.event(now_ns(), "stop", "")?;
+    drop(store);
+    // Rules removed and the run file closed: a console close may end the
+    // process now (the summary below is only a printout).
+    win::cleanup_done();
     println!("run saved to {}", db_path.display());
+    if let Err(e) = crate::summary::print(&db_path) {
+        eprintln!("note: summary unavailable: {e:#}");
+    }
     Ok(())
 }
 
@@ -1074,9 +1856,21 @@ struct RelayHeader {
     /// Totals over the run, logged at the end.
     events: u64,
     wrapped: u64,
+    /// When the current capture started, and whether a silent capture was
+    /// already restarted once (see [`HDR_SILENT`]).
+    started: Instant,
+    restarted: bool,
+    /// Wrapped streams whose address no live player claims yet, by address
+    /// (see [`credit_wrapped`]).
+    unowned: HashMap<SocketAddrV4, WrappedStream>,
 }
 
 const HDR_RETRY: Duration = Duration::from_secs(30);
+/// A capture ds3sm didn't start that delivers no packet at all for this
+/// long is a stuck one (T5/T6) and is restarted, once. Steam alone sends
+/// UDP every few seconds (relay pings, checks), so a working capture never
+/// stays at zero this long; someone else's working capture is left alone.
+const HDR_SILENT: Duration = Duration::from_secs(15);
 
 impl RelayHeader {
     fn new(enabled: bool, store: &Store) -> Result<Self> {
@@ -1087,6 +1881,9 @@ impl RelayHeader {
             last: (Instant::now(), 0),
             events: 0,
             wrapped: 0,
+            started: Instant::now(),
+            restarted: false,
+            unowned: HashMap::new(),
         };
         if enabled {
             h.start(store)?;
@@ -1103,10 +1900,16 @@ impl RelayHeader {
     }
 
     fn start(&mut self, store: &Store) -> Result<()> {
-        match pktcap::start() {
+        let got = if self.restarted {
+            pktcap::restart()
+        } else {
+            pktcap::start()
+        };
+        match got {
             Ok(c) => {
                 self.cap = Some(c);
                 self.last = (Instant::now(), 0);
+                self.started = Instant::now();
                 store.event(now_ns(), "relay_header_on", "")?;
             }
             Err(e) => {
@@ -1132,7 +1935,23 @@ impl RelayHeader {
         let Some(c) = &self.cap else { return Ok(()) };
         while let Ok(seen) = c.rx.try_recv() {
             match seen {
-                pktcap::Seen::Wrapped { t_ns, player } => {
+                pktcap::Seen::Wrapped {
+                    t_ns,
+                    relay,
+                    player,
+                    size,
+                    cred,
+                } => {
+                    let owner = credit_wrapped(peers, &mut self.unowned, player, size, t_ns);
+                    // A wrapped check: the credential is that session's (exact).
+                    if let Some(cred) = cred {
+                        if players.player_credential(player, cred, t_ns) {
+                            store.insert_player_seen(t_ns, player, Source::Credential.as_str())?;
+                        }
+                        if let Some(id) = owner {
+                            players.relay_credential(id, cred);
+                        }
+                    }
                     let s = Sighting {
                         ep: player,
                         t_ns,
@@ -1141,15 +1960,31 @@ impl RelayHeader {
                     if players.sighting(s) {
                         store.insert_player_seen(t_ns, player, Source::Wrapper.as_str())?;
                     }
+                    // The relay forwarding a known player's packets carries
+                    // that player's session.
+                    if let Some(id) = peer_with_ip(peers, *player.ip()) {
+                        add_session_relay(peers, id, relay, "wrapper", store)?;
+                    }
                 }
-                pktcap::Seen::RelayCred { relay, cred } => {
+                pktcap::Seen::RelayCred { t_ns, relay, cred } => {
+                    players.cred_heard(cred, t_ns);
                     if let [id] = reporters(peers, relay)[..] {
-                        players.relay_credential(id, cred);
+                        players.endpoint_credential(id, cred, t_ns);
+                    } else if let Some(id) = players.owner_of(&cred) {
+                        // Another endpoint answering with a session's
+                        // credential (T6: the relay's second port) is part
+                        // of the same session.
+                        add_session_relay(peers, id, relay, "credential", store)?;
                     }
                 }
                 pktcap::Seen::PlayerCred { t_ns, player, cred } => {
                     if players.player_credential(player, cred, t_ns) {
                         store.insert_player_seen(t_ns, player, Source::Credential.as_str())?;
+                    }
+                    // A check from a linked address names that player's session
+                    // credential (a shared relay endpoint included).
+                    if let Some(id) = peer_with_ip(peers, *player.ip()) {
+                        players.relay_credential(id, cred);
                     }
                 }
                 pktcap::Seen::Rtt {
@@ -1158,14 +1993,23 @@ impl RelayHeader {
                     cred,
                     rtt_ns,
                 } => {
+                    players.cred_heard(cred, t_ns);
                     // The session's player: by credential (exact, even on a
-                    // shared relay endpoint), else by Steam's endpoint.
+                    // shared relay endpoint), else by Steam's endpoint: only
+                    // for a live player alone on it whose own (other)
+                    // credential isn't still answering there, which would make
+                    // this a second session on the endpoint (G3).
                     let id = players.owner_of(&cred).or_else(|| {
-                        by_endpoint
-                            .get(&remote)
-                            .copied()
-                            .filter(|id| peers.get(id).is_some_and(|v| !v.shared_remote))
+                        by_endpoint.get(&remote).copied().filter(|id| {
+                            peers.get(id).is_some_and(|v| live(v) && !v.shared_remote)
+                                && !players.has_other_live_cred(*id, &cred, t_ns)
+                        })
                     });
+                    if let Some(o) = players.owner_of(&cred)
+                        && valve::is_relay_address(*remote.ip())
+                    {
+                        add_session_relay(peers, o, remote, "credential", store)?;
+                    }
                     let rtt_ms = rtt_ns as f64 / 1e6;
                     let sample = RttSample {
                         t_ns,
@@ -1180,7 +2024,9 @@ impl RelayHeader {
                             v.rtt.clear();
                         }
                         v.rtt.push(rtt_ms);
+                        v.min_exact_ms = Some(v.min_exact_ms.map_or(rtt_ms, |m| m.min(rtt_ms)));
                         v.exact_rtt_ns = t_ns;
+                        v.last_rtt_ns = v.last_rtt_ns.max(t_ns);
                     }
                 }
             }
@@ -1188,8 +2034,21 @@ impl RelayHeader {
         Ok(())
     }
 
-    /// Pause under heavy traffic; resume after `HDR_RETRY`.
+    /// Pause under heavy traffic; resume after `HDR_RETRY`. Restart a capture
+    /// someone else left running that delivers nothing (`HDR_SILENT`).
     fn guard(&mut self, store: &Store) -> Result<()> {
+        if let Some(c) = &self.cap
+            && !self.restarted
+            && !c.owns_pktmon()
+            && c.events.load(Ordering::Relaxed) == 0
+            && self.started.elapsed() >= HDR_SILENT
+        {
+            self.restarted = true;
+            self.cap = None;
+            store.event(now_ns(), "relay_header_restart", "silent capture")?;
+            self.start(store)?;
+            return Ok(());
+        }
         if let Some(c) = &self.cap {
             let el = self.last.0.elapsed();
             if el >= Duration::from_secs(5) {
@@ -1248,6 +2107,53 @@ impl RelayHeader {
     }
 }
 
+fn live(v: &PeerView) -> bool {
+    v.state.active || v.state.connecting
+}
+
+/// The player's addresses: Steam's reported remote when it isn't a relay,
+/// the linked address, and the endpoint counted for its rates.
+fn own_ips(v: &PeerView) -> impl Iterator<Item = Ipv4Addr> + '_ {
+    v.state
+        .remote
+        .map(|r| *r.ip())
+        .filter(|ip| !valve::is_relay_address(*ip))
+        .into_iter()
+        .chain(v.player_link.map(|l| l.ip))
+        .chain(v.player_ep.map(|e| *e.ip()))
+}
+
+/// The one live player `ip` belongs to, if exactly one claims it (two
+/// players behind one address can't be told apart this way).
+fn peer_with_ip(peers: &HashMap<SteamId, PeerView>, ip: Ipv4Addr) -> Option<SteamId> {
+    let mut it = peers
+        .iter()
+        .filter(|(_, v)| live(v) && own_ips(v).any(|o| o == ip))
+        .map(|(id, _)| *id);
+    let id = it.next()?;
+    it.next().is_none().then_some(id)
+}
+
+/// Tie a relay endpoint to a live player's current session (see
+/// `PeerView::session_relays`); logged once per endpoint and session.
+fn add_session_relay(
+    peers: &mut HashMap<SteamId, PeerView>,
+    id: SteamId,
+    relay: SocketAddrV4,
+    why: &str,
+    store: &Store,
+) -> Result<()> {
+    if let Some(v) = peers.get_mut(&id)
+        && live(v)
+        && v.state.remote != Some(relay)
+        && !v.session_relays.contains(&relay)
+    {
+        v.session_relays.push(relay);
+        store.event(now_ns(), "session_relay", &format!("{id} {relay} {why}"))?;
+    }
+    Ok(())
+}
+
 /// The live players Steam currently reports `ep` for. Usually one; two when
 /// both are relayed through the same relay endpoint.
 fn reporters(peers: &HashMap<SteamId, PeerView>, ep: SocketAddrV4) -> Vec<SteamId> {
@@ -1256,6 +2162,238 @@ fn reporters(peers: &HashMap<SteamId, PeerView>, ep: SocketAddrV4) -> Vec<SteamI
         .filter(|(_, v)| (v.state.active || v.state.connecting) && v.state.remote == Some(ep))
         .map(|(id, _)| *id)
         .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+/// The enforcement step (`enforce.rs`): for each live peer this account has
+/// blocked, add a firewall rule for every path not yet blocked; drop the
+/// relay-endpoint rules of players whose session ended, and all rules of
+/// players no longer blocked (also when they are offline: their host rules
+/// would otherwise keep an unblocked friend out for the rest of the run).
+/// Each rule is logged (`enforce_block`, `enforce_release`).
+fn enforce_blocks(
+    enf: &mut Enforcer,
+    active: &[(SteamId, P2PState)],
+    current: &[SteamId],
+    peers: &mut HashMap<SteamId, PeerView>,
+    is_blocked: impl Fn(SteamId) -> bool,
+    relay_rx: &[(SocketAddrV4, i128)],
+    ctx: &RelayCtx<'_>,
+    store: &Store,
+    t: i128,
+) -> Result<()> {
+    let det = ctx.detectors;
+    let now = Instant::now();
+    let only_peer = active.len() == 1;
+    for (id, st) in active {
+        let Some(v) = peers.get(id) else { continue };
+        if !v.blocked {
+            for tg in enf.release(*id, true) {
+                store.event(t, "enforce_release", &format!("{id} {tg} unblocked"))?;
+            }
+            continue;
+        }
+        let mut relay_eps = v.relay_eps.clone();
+        relay_eps.extend(&v.session_relays);
+        if only_peer && let Some(since) = v.session_start {
+            relay_eps.extend(enforce::active_relay_eps(relay_rx, since, |ip| {
+                ctx.is_relay_ip(ip)
+            }));
+        }
+        let paths = enforce::Paths {
+            remote: st.remote,
+            remote_is_relay: v.evidence.remote_is_relay(&det),
+            relay_eps,
+            player_ip: v.player_link.map(|l| l.ip),
+            player_ep: v.player_ep,
+        };
+        let taken = |tg: Target| target_in_use(peers, *id, tg);
+        let wanted = enforce::targets(&paths, |ip| ctx.is_relay_ip(ip), taken);
+        for a in enf.apply(*id, &wanted, now) {
+            let outcome = a
+                .error
+                .map_or_else(|| "ok".to_string(), |e| format!("failed: {e}"));
+            store.event(t, "enforce_block", &format!("{id} {} {outcome}", a.target))?;
+        }
+    }
+    // Players with rules but no session: relay-endpoint rules go; all rules
+    // go if they were unblocked meanwhile (`blocked` is otherwise only
+    // refreshed for live peers).
+    for id in enf.players() {
+        if current.contains(&id) {
+            continue;
+        }
+        let unblocked = !is_blocked(id);
+        if unblocked && let Some(v) = peers.get_mut(&id) {
+            v.blocked = false;
+            store.event(t, "blocked_by_me", &format!("{id} 0"))?;
+        }
+        let why = if unblocked {
+            "unblocked"
+        } else {
+            "session_ended"
+        };
+        for tg in enf.release(id, unblocked) {
+            store.event(t, "enforce_release", &format!("{id} {tg} {why}"))?;
+        }
+    }
+    for (id, v) in peers.iter_mut() {
+        v.enforced = enf.count(*id);
+    }
+    Ok(())
+}
+
+/// How often the blocked accounts are re-read (a block added mid-run is
+/// picked up within this long; `i_blocked` is checked every poll anyway).
+const BLOCKED_REFRESH: Duration = Duration::from_secs(30);
+
+/// Which direction of each live session goes direct and which through a
+/// relay (`OneSided`), from the rates on the player's own endpoint and on
+/// the session's relay endpoints; logged on change (`one_sided`).
+fn update_one_sided(
+    peers: &mut HashMap<SteamId, PeerView>,
+    traffic: &HashMap<SocketAddrV4, Traffic>,
+    side: &SteamSide,
+    store: &Store,
+    t: i128,
+) -> Result<()> {
+    for (id, v) in peers.iter_mut() {
+        let now = if !live(v) {
+            None
+        } else {
+            let relay_eps: HashSet<SocketAddrV4> = v
+                .relay_eps
+                .iter()
+                .chain(&v.session_relays)
+                .copied()
+                .chain(v.state.remote.filter(|r| valve::is_relay_address(*r.ip())))
+                .collect();
+            let relay_out: f64 = relay_eps
+                .iter()
+                .map(|e| ep_rates(e, traffic, side, t).1)
+                .sum();
+            let relay_in: f64 = relay_eps
+                .iter()
+                .map(|e| ep_rates(e, traffic, side, t).0)
+                .sum::<f64>()
+                + v.wrapped_in.reading(t).map_or(0.0, |(pps, _)| pps);
+            // The player's own endpoint: the direct stream, or Steam's remote
+            // when it is the player's address.
+            let own = v
+                .player_ep
+                .or(v.state.remote.filter(|r| !valve::is_relay_address(*r.ip())));
+            let (own_in, own_out) = own.map_or((0.0, 0.0), |e| ep_rates(&e, traffic, side, t));
+            if own_in >= relay::GAME_IN_PPS
+                && own_out < OWN_GAME_PPS
+                && relay_out >= relay::GAME_IN_PPS
+            {
+                Some(OneSided::TheirsDirect)
+            } else if own_out >= relay::GAME_IN_PPS
+                && own_in < OWN_GAME_PPS
+                && relay_in >= relay::GAME_IN_PPS
+            {
+                Some(OneSided::YoursDirect)
+            } else {
+                None
+            }
+        };
+        match one_sided_step(v.one_sided, &mut v.one_sided_seen, now, t) {
+            OneSidedChange::None => {}
+            OneSidedChange::Cleared => {
+                store.event(t, "one_sided", &format!("{id} 0"))?;
+                v.one_sided = None;
+            }
+            OneSidedChange::Held(d, since) => {
+                let what = match d {
+                    OneSided::TheirsDirect => "theirs_direct",
+                    OneSided::YoursDirect => "yours_direct",
+                };
+                // Stamped when the rates first showed it, so the event marks
+                // the start of the one-sided stretch.
+                store.event(since, "one_sided", &format!("{id} {what}"))?;
+                v.one_sided = Some(d);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// How long the rates must show a one-sided path before it counts (G4,
+/// 2026-12-02): while Steam switches paths, the old and new paths overlap
+/// for 0.5–10 s and look one-sided for a moment. Four 5 s rate windows.
+pub const ONE_SIDED_HOLD_NS: i128 = 20_000_000_000;
+
+#[derive(Debug, PartialEq, Eq)]
+enum OneSidedChange {
+    None,
+    /// The counted direction no longer holds.
+    Cleared,
+    /// A direction held for `ONE_SIDED_HOLD_NS`, seen first at this time.
+    Held(OneSided, i128),
+}
+
+/// One poll of the one-sided flag: `counted` is the flag as shown and
+/// logged, `seen` what the rates showed and since when, `now` this poll's
+/// reading. A counted direction clears at once when the rates stop showing
+/// it; a new one counts only once held for `ONE_SIDED_HOLD_NS`.
+fn one_sided_step(
+    counted: Option<OneSided>,
+    seen: &mut Option<(OneSided, i128)>,
+    now: Option<OneSided>,
+    t: i128,
+) -> OneSidedChange {
+    let Some(d) = now else {
+        *seen = None;
+        return if counted.is_some() {
+            OneSidedChange::Cleared
+        } else {
+            OneSidedChange::None
+        };
+    };
+    if counted.is_some() && counted != Some(d) {
+        // The other direction now: the counted one has ended; the new one
+        // starts its own hold.
+        *seen = Some((d, t));
+        return OneSidedChange::Cleared;
+    }
+    let since = match *seen {
+        Some((s, since)) if s == d => since,
+        _ => {
+            *seen = Some((d, t));
+            t
+        }
+    };
+    if counted.is_none() && t - since >= ONE_SIDED_HOLD_NS {
+        OneSidedChange::Held(d, since)
+    } else {
+        OneSidedChange::None
+    }
+}
+
+/// Whether a live peer other than `id` uses `tg`: an endpoint it reports,
+/// is relayed through or streams from, or (for a host rule) any of its own
+/// addresses. Only live peers count; `by_endpoint` keeps departed peers'
+/// relay endpoints, and relay ports (4379/4380) are reused by everyone.
+fn target_in_use(peers: &HashMap<SteamId, PeerView>, id: SteamId, tg: Target) -> bool {
+    peers
+        .iter()
+        .filter(|(o, pv)| **o != id && (pv.state.active || pv.state.connecting))
+        .any(|(_, pv)| {
+            let eps = pv
+                .state
+                .remote
+                .iter()
+                .chain(&pv.relay_eps)
+                .chain(&pv.session_relays)
+                .chain(&pv.player_ep);
+            match tg {
+                Target::Endpoint(ep) => eps.into_iter().any(|e| *e == ep),
+                Target::Host(ip) => {
+                    eps.into_iter().any(|e| *e.ip() == ip)
+                        || pv.player_link.is_some_and(|l| l.ip == ip)
+                }
+            }
+        })
 }
 
 /// Inbound stream rate above which a mostly-inbound, non-Valve steam.exe
@@ -1287,7 +2425,7 @@ const DIRECT_FRESH_NS: i128 = 15_000_000_000;
 #[allow(clippy::too_many_arguments)]
 /// The player-address step, after the relay step (rules in `playerip.rs`):
 /// note relay episode starts and Steam-reported player addresses, collect
-/// direct sightings from steam.exe's unclaimed endpoints, link, and log each
+/// direct streams from steam.exe's unclaimed endpoints, link, and log each
 /// new sighting (`player_seen`) and link (`player_link`, event
 /// `player_linked`).
 fn update_players(
@@ -1367,8 +2505,22 @@ fn update_players(
     }
     for (id, v) in peers.iter_mut() {
         v.player_link = players.link(*id);
-        let new_ep = if v.evidence.remote_is_relay(&det) {
-            players.direct_endpoint(*id)
+        // Of the endpoints carrying its credential (a player can check from
+        // two addresses, G3), the busiest; else its direct sighting.
+        let relayed = v.evidence.remote_is_relay(&det);
+        let mine = if relayed {
+            players.cred_endpoints(*id)
+        } else {
+            Vec::new()
+        };
+        let by_cred = mine
+            .into_iter()
+            .map(|e| (e, ep_rates(&e, traffic, side, t).0))
+            .filter(|(_, pps)| *pps >= OWN_GAME_PPS)
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(e, _)| e);
+        let new_ep = if relayed {
+            by_cred.or_else(|| players.direct_endpoint(*id))
         } else {
             None
         };
@@ -1380,14 +2532,14 @@ fn update_players(
             .filter(|e| by_endpoint.get(e) == Some(id) && !v.relay_eps.contains(e))
             .filter(|e| v.state.remote != Some(*e));
         let owner = new_ep.and_then(|e| by_endpoint.get(&e).copied());
-        let want = counted_player_ep(new_ep, v.player_link, owner, *id);
+        let want = counted_player_ep(new_ep, by_cred.is_some(), v.player_link, owner, *id);
         if old != want {
             if let Some(o) = old {
                 by_endpoint.remove(&o);
                 traffic.remove(&o);
                 store.event(t, "player_stream_unattributed", &format!("{id} {o}"))?;
             }
-            if let Some(n) = want {
+            if let Some(n) = newly_counted(want, owner, *id) {
                 by_endpoint.insert(n, *id);
                 store.event(t, "player_stream_attributed", &format!("{id} {n}"))?;
             }
@@ -1403,13 +2555,27 @@ fn update_players(
 /// already owns the endpoint.
 fn counted_player_ep(
     ep: Option<SocketAddrV4>,
+    by_cred: bool,
     link: Option<playerip::Link>,
     owner: Option<SteamId>,
     id: SteamId,
 ) -> Option<SocketAddrV4> {
     let ep = ep?;
-    let exact = link.is_some_and(|l| l.source.exact() && l.ip == *ep.ip());
+    // An endpoint that carried the session's credential is exact too.
+    let exact = by_cred || link.is_some_and(|l| l.source.exact() && l.ip == *ep.ip());
     (exact && owner.is_none_or(|o| o == id)).then_some(ep)
+}
+
+/// The endpoint to start counting for a player: `want`, unless it already
+/// counts for that player another way (Steam's remote, a relay endpoint).
+/// `old` leaves those out, so without this check the same endpoint was
+/// attributed and logged again on every poll (G4).
+fn newly_counted(
+    want: Option<SocketAddrV4>,
+    owner: Option<SteamId>,
+    id: SteamId,
+) -> Option<SocketAddrV4> {
+    want.filter(|_| owner != Some(id))
 }
 
 /// Whether an endpoint has carried both a request-sized send and a
@@ -1557,6 +2723,46 @@ fn update_relays(
         })
         .collect();
     let e1_ep = relay::pick(flag_only.len(), &candidates, &all_reported);
+    // The one unnamed-relay session, if its relay endpoint can be timed.
+    let timed: Option<(SteamId, SocketAddrV4)> = match flag_only[..] {
+        [id] => {
+            let mut claimed = all_reported.clone();
+            for (o, v) in peers.iter() {
+                if *o != id {
+                    claimed.extend(v.relay_eps.iter().copied());
+                }
+            }
+            let v = &peers[&id];
+            let found = v.timed_relay.filter(|e| !claimed.contains(e)).or_else(|| {
+                let start = v.session_start?;
+                let others: Vec<i128> = peers
+                    .iter()
+                    .filter(|(o, _)| **o != id)
+                    .filter_map(|(_, o)| o.last_session_start)
+                    .collect();
+                let cands: Vec<(SocketAddrV4, i128)> = candidates
+                    .iter()
+                    .filter(|c| {
+                        c.relay_addr
+                            && !claimed.contains(&c.ep)
+                            && c.ep.port() != relay::STUN_SERVER_PORT
+                            && c.pps > 0.0
+                    })
+                    .filter_map(|c| Some((c.ep, ep_active_since(&c.ep, traffic, side)?)))
+                    .collect();
+                timed_relay(start, &others, &cands, t)
+            });
+            found.map(|e| (id, e))
+        }
+        _ => None,
+    };
+    if let Some((id, ep)) = timed
+        && let Some(v) = peers.get_mut(&id)
+        && v.timed_relay != Some(ep)
+    {
+        v.timed_relay = Some(ep);
+        store.event(t, "relay_timed", &format!("{id} {ep}"))?;
+    }
     let mut want_ip: HashMap<SteamId, Ipv4Addr> = HashMap::new();
     for (id, st) in active {
         let Some(v) = peers.get(id) else { continue };
@@ -1564,14 +2770,24 @@ fn update_relays(
             if let Some(r) = st.remote {
                 want_ip.insert(*id, *r.ip());
             }
+        } else if let Some((_, ep)) = timed.filter(|(o, _)| o == id) {
+            want_ip.insert(*id, *ep.ip());
         } else if flag_only.first() == Some(id)
             && let Some(ep) = e1_ep
         {
             want_ip.insert(*id, *ep.ip());
         }
     }
-    // 3 and 4. Attribute (only for the single relayed peer, if there is
-    // exactly one), and place the relay. Peers that left get nothing.
+    // 3 and 4. Attribute (for the single relayed peer, if there is exactly
+    // one, or the unnamed-relay session's timed endpoint), and place the relay. Peers that left get nothing.
+    // Still connected with an address: a session winding down reports no
+    // address while "connecting", which withdraws the evidence but says
+    // nothing against the relay (G3: four relayed players read `direct`).
+    let still_active: HashSet<SteamId> = active
+        .iter()
+        .filter(|(_, st)| st.active && st.remote.is_some())
+        .map(|(id, _)| *id)
+        .collect();
     for (id, view) in peers.iter_mut() {
         let ip = want_ip.get(id).copied();
         let want = if relayed.len() == 1 && relayed[0] == *id {
@@ -1587,6 +2803,8 @@ fn update_relays(
                 &view.relay_eps,
                 pick,
             )
+        } else if let Some((_, ep)) = timed.filter(|(o, _)| o == id) {
+            vec![ep]
         } else {
             Vec::new()
         };
@@ -1605,6 +2823,13 @@ fn update_relays(
             view.relay_eps = want;
         }
         if view.relay_ip != ip {
+            // The relay evidence was withdrawn while the session goes on (G2:
+            // 4 s of pattern evidence on a direct player's address): the
+            // stored relay row would otherwise label a direct player relayed.
+            // A peer that left keeps its row for the summary.
+            if ip.is_none() && view.relay_ip.is_some() && still_active.contains(id) {
+                store.delete_geo(*id, GeoSubject::Relay)?;
+            }
             view.relay_ip = ip;
             view.relay_geo = None;
             if let Some(ip) = ip {
@@ -1802,6 +3027,10 @@ fn drain_etw(
             &mut side.traffic
         };
         let tr = map.entry(d.remote).or_default();
+        if tr.last_any_ns == 0 || d.t_ns - tr.last_any_ns > IDLE_NS {
+            tr.active_since_ns = d.t_ns;
+        }
+        tr.last_any_ns = tr.last_any_ns.max(d.t_ns);
         match d.dir {
             Direction::Send => {
                 tr.pkts_out += 1;
@@ -1831,12 +3060,14 @@ fn drain_etw(
                 source: RttSource::EtwStun,
             };
             let id = if counted {
-                // Not a shared relay remote, and not the player's direct
-                // endpoint: checks there test another path than the one in use.
+                // Not a shared relay remote, and not the player's own direct
+                // stream: checks there test another path than the one in use.
+                // Only a live player (an endpoint can outlast its session).
                 by_endpoint.get(&m.remote).copied().filter(|id| {
-                    !peers.get(id).is_some_and(|v| {
-                        (v.shared_remote && v.state.remote == Some(m.remote))
-                            || (v.player_ep == Some(m.remote) && !v.is_relay_endpoint(&m.remote))
+                    peers.get(id).is_some_and(|v| {
+                        live(v)
+                            && !(v.shared_remote && v.state.remote == Some(m.remote))
+                            && !(v.player_ep == Some(m.remote) && !v.is_relay_endpoint(&m.remote))
                     })
                 })
             } else {
@@ -1845,6 +3076,7 @@ fn drain_etw(
             store.insert_rtt(id, m.remote, &sample)?;
             match id.and_then(|id| peers.get_mut(&id)) {
                 Some(view) => {
+                    view.last_rtt_ns = view.last_rtt_ns.max(m.t_ns);
                     if m.t_ns - view.exact_rtt_ns > EXACT_HOLD_NS {
                         view.rtt.push(m.rtt_ms);
                     }
@@ -2008,7 +3240,9 @@ fn locate(
     // Remember the address even if the lookup finds nothing, so it isn't
     // retried on every poll; a new address triggers a new lookup.
     view.geo_ip = Some(*remote.ip());
+    view.min_exact_ms = None;
     view.geo = None;
+    view.geo_alt = None;
     view.distance_km = None;
     view.bound_ms = None;
     view.net_kind = None;
@@ -2034,6 +3268,23 @@ fn locate(
     }
     let Some(db) = geodb else { return Ok(()) };
     if let Some(g) = db.lookup(ip) {
+        if let Some(g2) = ctx.geodb2.and_then(|d| d.lookup(ip))
+            && geo::disagree(&g, &g2)
+        {
+            let c = |g: &GeoInfo| g.country.clone().unwrap_or_else(|| "?".into());
+            store.event(
+                now_ns(),
+                "geo_disagree",
+                &format!(
+                    "{id} {}={} {}={}",
+                    ctx.geo_labels.0,
+                    c(&g),
+                    ctx.geo_labels.1,
+                    c(&g2)
+                ),
+            )?;
+            view.geo_alt = Some(g2);
+        }
         if let (Some(h), Some(loc)) = (home, g.location) {
             let d = geo::great_circle_km(h, loc);
             view.distance_km = Some(d);
@@ -2044,7 +3295,8 @@ fn locate(
             GeoSubject::Peer,
             &GeoRow {
                 country: g.country.as_deref(),
-                // A player's city is not kept; the column stays for old runs.
+                // A player's city is not stored; the database's coordinates
+                // are, for the distance and bound columns.
                 city: None,
                 lat: g.location.map(|l| l.lat),
                 lon: g.location.map(|l| l.lon),
@@ -2067,15 +3319,12 @@ fn opt(v: Option<f64>, prec: usize) -> String {
 }
 
 /// The relay's place: Valve's site code and city (e.g. `sea Seattle`), else
-/// the GeoIP place and city. A relay is Valve's server, so its city is
-/// shown.
+/// the GeoIP country and city. A relay is Valve's server, so its city is
+/// always shown.
 fn relay_label(r: &RelayGeo) -> String {
     match (r.site, &r.geo) {
         (Some(p), _) => format!("{} {}", p.code, p.desc.split(" (").next().unwrap_or(p.desc)),
-        (None, Some(g)) => match &g.city {
-            Some(c) => format!("? {} {c}", geo::place_label(g)),
-            None => format!("? {}", geo::place_label(g)),
-        },
+        (None, Some(g)) => format!("? {}", geo::place_label(g, true)),
         (None, None) => "?".into(),
     }
 }
@@ -2092,6 +3341,83 @@ fn player_line(v: &PeerView) -> String {
         Source::Wrapper => "from the relay header (timing)",
     };
     format!("linked, {how}")
+}
+
+/// Write to the player history what this session newly shows about each
+/// live player: their place (country and region, labelled when it is a VPN,
+/// datacenter or satellite network's). Each value once per session
+/// (`PeerView::hist_noted`).
+fn note_history(
+    h: &History,
+    current: &[SteamId],
+    peers: &mut HashMap<SteamId, PeerView>,
+    t: i128,
+) -> Result<()> {
+    for id in current {
+        let Some(v) = peers.get_mut(id) else { continue };
+        let mut new: Vec<(&'static str, String)> = Vec::new();
+        if let Some(g) = &v.geo {
+            let mut place = geo::place_label(g, false);
+            if let Some(k) = v.net_kind {
+                place = format!("{place} {}", k.label());
+            }
+            new.push((history::PLACE, place));
+        }
+        for (kind, value) in new {
+            if v.hist_noted.insert((kind, value.clone())) {
+                h.note(*id, kind, &value, t)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The status lines above the table: home, your own connection, and a
+/// recent "several players stalled" verdict.
+fn status_lines(
+    home: HomeSource,
+    base: &HashMap<ProbeTarget, Recent>,
+    prober: Option<&Prober>,
+    stall: Option<&Stall>,
+    t: i128,
+) -> Vec<String> {
+    let mut v = vec![home.text()];
+    let part = |tg: ProbeTarget, label: String| {
+        base.get(&tg)
+            .and_then(Recent::summary)
+            .map(|(med, lost, n)| {
+                let m = if med.is_nan() {
+                    "-".into()
+                } else {
+                    format!("{med:.0} ms")
+                };
+                format!("{label} {m} (lost {lost}/{n})")
+            })
+    };
+    let relay_label = prober.and_then(Prober::relay).map_or("relay".into(), |ip| {
+        valve::site(ip).map_or("Valve relay".into(), |s| format!("relay {}", s.code))
+    });
+    let parts: Vec<String> = [
+        part(ProbeTarget::Router, "router".into()),
+        part(ProbeTarget::Relay, relay_label),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if !parts.is_empty() {
+        v.push(format!("your connection (last 30 s): {}", parts.join(", ")));
+    }
+    if let Some(s) = stall
+        && (s.active || t - s.at < 60_000_000_000)
+    {
+        let when = (t - s.at) / 1_000_000_000;
+        v.push(format!(
+            "!! {} players stalled at once ({when} s ago): {}",
+            s.n,
+            s.verdict.text()
+        ));
+    }
+    v
 }
 
 /// Cut a label to `w` characters for a fixed-width column.
@@ -2121,6 +3447,8 @@ fn draw(
     etw_on: bool,
     tcp: Option<&TcpPaths>,
     relay_header: &str,
+    game: &GameHook,
+    status: &[String],
 ) {
     let det = &ctx.detectors;
     let t_now = now_ns();
@@ -2132,13 +3460,26 @@ fn draw(
     out.push_str(&format!(
         "RTT/jit/pps/nrep = {} (ETW); player/relay_loc/km/bound/infl = {} (GeoIP); '-' = {}\n\
          sd/ipdv = RTT variation; jit = RFC 3550 jitter of the player's 12 Hz inbound stream (ms)\n\
-         player = the player's own rough location; relay_loc = the Valve relay in use; km/bound/infl are to the player\n\n",
+         player = the player's own rough location; relay_loc = the Valve relay in use; km/bound/infl are to the player\n\
+         {}\n",
         Provenance::Measured.as_str(),
         Provenance::Estimated.as_str(),
-        Provenance::Unknown.as_str()
+        Provenance::Unknown.as_str(),
+        game.legend()
     ));
+    for line in status {
+        out.push_str(line);
+        out.push('\n');
+    }
+    if !status.is_empty() {
+        out.push('\n');
+    }
+    // No address column; the player column fits country and province/state.
+    let (remote_head, loc_w) = ("", 22);
+    // The optional hook's column (empty here), with its separator.
+    let char_head = game.char_head();
     out.push_str(&format!(
-        "{:<17} {:<16} {:<3} {:<5} {:<4} {:>6} {:>6} {:>6} {:>6} {:>6} {:>5} {:>5} {:>7} {:>7} {:<22} {:<14} {:>6} {:>6} {:>5}\n",
+        "{:<17} {:<16} {char_head}{:<3} {:<5} {:<4} {remote_head}{:>6} {:>6} {:>6} {:>6} {:>6} {:>5} {:>5} {:>7} {:>7} {:<loc_w$} {:<14} {:>6} {:>6} {:>5}\n",
         "steam_id", "name", "st", "relay", "via", "last", "med", "p95", "sd", "ipdv",
         "jit", "nrep%", "pps_in", "pps_out", "player", "relay_loc", "km", "bound", "infl"
     ));
@@ -2167,12 +3508,14 @@ fn draw(
         } else {
             "-"
         };
-        // RTT and nrep come from the endpoint carrying the checks (the relay
-        // endpoint for a relayed peer); pps sums every endpoint counted for
-        // the peer.
+        // `B`: this account has blocked the player on Steam.
+        let st = format!("{st}{}", if v.blocked { "B" } else { "" });
         let stun_ep = v.stun_endpoint(matcher);
+        let remote = "";
         let relayed = v.evidence.relayed(det);
-        let inferred = !v.relay_eps.is_empty() || v.evidence.remote_is_relay(det);
+        let inferred = !v.relay_eps.is_empty()
+            || !v.session_relays.is_empty()
+            || v.evidence.remote_is_relay(det);
         let relay_col = match (relayed, inferred) {
             (true, true) => "yes*",
             (true, false) => "yes",
@@ -2184,16 +3527,15 @@ fn draw(
                 .then(|| 100.0 * (c.requests.saturating_sub(c.matched)) as f64 / c.requests as f64)
         });
         let eps = v.endpoints();
-        let (pin, pout) = if eps.is_empty() {
-            (None, None)
-        } else {
-            let (i, o) = eps.iter().fold((0.0, 0.0), |(i, o), e| {
-                let (a, b) = ep_rates(e, traffic, side, t_now);
-                (i + a, o + b)
-            });
-            (Some(i), Some(o))
-        };
-        let jit = peer_jitter(&eps, traffic, side, t_now);
+        let (pin, pout) = peer_pps(v, traffic, side, t_now);
+        let mut jit = peer_jitter(&eps, traffic, side, t_now, matcher.reply_size());
+        // The player's own forwarded packets, counted per player: exact even
+        // when their relay endpoint carries other players too.
+        if let Some((_, wj)) = v.wrapped_in.reading(t_now)
+            && (v.relay_eps.is_empty() || v.shared_remote || jit.is_none())
+        {
+            jit = wj.or(jit);
+        }
         let (relay_col, loss_col, pin, pout, jit) = match tcp_path {
             Some(p) => (
                 "tcp",
@@ -2205,9 +3547,12 @@ fn draw(
             ),
             None => (relay_col, opt(noreply, 0), pin, pout, jit),
         };
-        // Two separate places: the player's own (country and province/state)
+        // Two separate places: the player's (country and province/state)
         // and the Valve relay in use, if any.
-        let mut player = v.geo.as_ref().map_or_else(|| "-".into(), geo::place_label);
+        let mut player = v
+            .geo
+            .as_ref()
+            .map_or_else(|| "-".into(), |g| geo::place_label(g, false));
         if let Some(k) = v.net_kind {
             player = format!("{player} {}", k.label());
         }
@@ -2216,6 +3561,9 @@ fn draw(
         }
         if v.inflated {
             player.push_str(" infl+");
+        }
+        if v.geo_alt.is_some() {
+            player.push_str(" geo?");
         }
         let relay_loc = v.relay_geo.as_ref().map_or_else(|| "-".into(), relay_label);
         let (km, bound) = (v.distance_km, v.bound_ms);
@@ -2236,8 +3584,10 @@ fn draw(
             .chars()
             .take(16)
             .collect();
+        // The optional hook's column (empty here).
+        let char_col = game.char_cell(*id);
         out.push_str(&format!(
-            "{:<17} {:<16} {:<3} {:<5} {:<4} {:>6} {:>6} {:>6} {:>6} {:>6} {:>5} {:>5} {:>7} {:>7} {:<22} {:<14} {:>6} {:>6} {:>5}\n",
+            "{:<17} {:<16} {char_col}{:<3} {:<5} {:<4} {remote}{:>6} {:>6} {:>6} {:>6} {:>6} {:>5} {:>5} {:>7} {:>7} {:<loc_w$} {:<14} {:>6} {:>6} {:>5}\n",
             id.to_string(),
             name,
             st,
@@ -2252,16 +3602,20 @@ fn draw(
             loss_col,
             opt(pin, 0),
             opt(pout, 0),
-            trunc(&player, 22),
+            trunc(&player, loc_w),
             trunc(&relay_loc, 14),
             opt(km, 0),
             opt(bound, 1),
             infl_col,
         ));
     }
-    if current.is_empty() {
+    // The optional hook's extra rows (none here).
+    let game_rows = game.extra_rows(&mut out);
+    if current.is_empty() && !game_rows {
         out.push_str("(no active P2P sessions)\n");
     }
+    // The optional hook's alerts (none here).
+    game.alerts(&mut out);
     let shown: Vec<(SteamId, &PeerView)> = current
         .iter()
         .filter_map(|id| peers.get(id).map(|v| (*id, v)))
@@ -2304,6 +3658,58 @@ fn draw(
              size and timing there, so only exact (relay header reading) ping samples count, and nrep% is held back\n"
         ));
     }
+    // Blocked players: whether the block is being enforced (`enforce.rs`).
+    for (_, v) in shown.iter().filter(|(_, v)| v.blocked) {
+        let name = v.persona.clone().unwrap_or_else(|| "?".into());
+        let why = match &v.local_block {
+            Some(n) if n.is_empty() => "on your ds3sm block list".to_string(),
+            Some(n) => format!("on your ds3sm block list ({n})"),
+            None => "you blocked this player on Steam".to_string(),
+        };
+        out.push_str(&if v.enforced > 0 {
+            format!(
+                "BLOCKED {name}: {why}; enforcing with {} firewall rule(s) on every known path\n",
+                v.enforced
+            )
+        } else {
+            format!("BLOCKED {name}: {why}; no path to block yet (or enforcement off)\n")
+        });
+    }
+    // Returning players (`history.rs`).
+    for (_, v) in shown.iter() {
+        if let Some(p) = &v.prior {
+            let name = v.persona.clone().unwrap_or_else(|| "?".into());
+            out.push_str(&history::prior_line(&name, p, v.persona.as_deref()));
+            out.push('\n');
+        }
+    }
+    // Sessions whose two directions take different paths.
+    for (_, v) in shown.iter() {
+        let Some(dir) = v.one_sided else { continue };
+        let name = v.persona.clone().unwrap_or_else(|| "?".into());
+        let relay = v
+            .relay_geo
+            .as_ref()
+            .map_or_else(|| "a relay".into(), |r| format!("relay {}", relay_label(r)));
+        let ping = v
+            .rtt
+            .summary()
+            .map_or_else(|| "?".into(), |s| format!("{:.0} ms", s.median));
+        let text = match dir {
+            OneSided::TheirsDirect => format!(
+                "their packets come straight to you, yours go through {relay}. Your ping ({ping}) \
+                 times the relayed loop; their own ping times the direct one, which can't be timed \
+                 from here"
+            ),
+            OneSided::YoursDirect => format!(
+                "your packets go straight to them, theirs come through {relay}. Your ping ({ping}) \
+                 times the direct loop; their own ping times the relayed one"
+            ),
+        };
+        out.push_str(&format!(
+            "ONE-SIDED {name}: {text}. Whoever's packets take the faster path is seen sooner.\n"
+        ));
+    }
     // Where GeoIP can't be trusted, the ping still caps the distance.
     for (_, v) in shown.iter() {
         let s = v.rtt.summary();
@@ -2321,14 +3727,35 @@ fn draw(
             None => "a place the ping rules out",
         };
         // Above half the Earth's circumference the cap rules nothing out.
-        let cap = s
-            .and_then(|s| geo::useful_distance_cap_km(s.min))
+        // The lowest exact ping for this address, so the cap doesn't drift
+        // with the sliding window (paired-by-size samples can alias low, so
+        // they only stand in until exact ones arrive).
+        let cap = v
+            .min_exact_ms
+            .or(s.map(|s| s.min))
+            .and_then(geo::useful_distance_cap_km)
             .map_or_else(String::new, |km| {
                 format!("; from the ping, the player is within {km:.0} km")
             });
         out.push_str(&format!(
             "{name}: the address is {what}, so the player's own location is unknown and infl is left out{cap}\n"
         ));
+    }
+    // The optional hook's per-player alerts (none here).
+    game.peer_alerts(&shown, &mut out, t_now);
+    // Places the two GeoIP databases disagree on.
+    let precise = false; // country and province/state only
+    for (_, v) in shown.iter() {
+        if let (Some(a), Some(b)) = (&v.geo, &v.geo_alt) {
+            let name = v.persona.clone().unwrap_or_else(|| "?".into());
+            out.push_str(&format!(
+                "{name}: location uncertain, the databases disagree: {} says {}, {} says {}\n",
+                ctx.geo_labels.0,
+                geo::place_label(a, precise),
+                ctx.geo_labels.1,
+                geo::place_label(b, precise)
+            ));
+        }
     }
     // The two signals from ds3sm's own data (labelled, never called certain).
     for (_, v) in shown.iter() {
@@ -2515,8 +3942,21 @@ fn draw(
 }
 
 // ---------------------------------------------------------------------------
-// Unit tests: which packets count towards a peer.
+// Unit tests: the Ctrl+C guard, which packets count towards a peer, the
+// relay step and packet rates.
 // ---------------------------------------------------------------------------
+#[cfg(test)]
+mod guard_tests {
+    use super::*;
+
+    #[test]
+    fn ctrl_c_needs_a_second_press_within_3_s() {
+        assert!(!ctrlc_confirms(0, 10_000));
+        assert!(ctrlc_confirms(10_000, 12_000));
+        assert!(!ctrlc_confirms(10_000, 14_000));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2554,40 +3994,109 @@ mod tests {
         };
         // E6: a credential-linked VPN exit carries the whole inbound stream.
         assert_eq!(
-            counted_player_ep(Some(ep), link(Source::Credential), None, me),
+            counted_player_ep(Some(ep), false, link(Source::Credential), None, me),
             Some(ep)
         );
         assert_eq!(
-            counted_player_ep(Some(ep), link(Source::Steam), Some(me), me),
+            counted_player_ep(Some(ep), false, link(Source::Steam), Some(me), me),
             Some(ep)
         );
         // A timing guess could be another player's stream (Run 1 bug).
         assert_eq!(
-            counted_player_ep(Some(ep), link(Source::Direct), None, me),
+            counted_player_ep(Some(ep), false, link(Source::Direct), None, me),
             None
         );
         assert_eq!(
-            counted_player_ep(Some(ep), link(Source::Wrapper), None, me),
+            counted_player_ep(Some(ep), false, link(Source::Wrapper), None, me),
             None
         );
         // Never take an endpoint another peer owns, or one at another address.
         assert_eq!(
-            counted_player_ep(Some(ep), link(Source::Credential), Some(other), me),
+            counted_player_ep(Some(ep), false, link(Source::Credential), Some(other), me),
             None
         );
         let elsewhere = Some(Link {
             ip: Ipv4Addr::new(198, 51, 100, 1),
             source: Source::Credential,
         });
-        assert_eq!(counted_player_ep(Some(ep), elsewhere, None, me), None);
         assert_eq!(
-            counted_player_ep(None, link(Source::Credential), None, me),
+            counted_player_ep(Some(ep), false, elsewhere, None, me),
+            None
+        );
+        assert_eq!(
+            counted_player_ep(None, false, link(Source::Credential), None, me),
             None
         );
     }
 
     #[test]
-    fn player_addresses_are_hidden() {
+    fn stream_already_counted_for_the_player_is_not_attributed_again() {
+        let ep = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 9), 65052);
+        let me = SteamId(1);
+        // G4: the stream was Steam's remote, already counted for the player,
+        // and was logged as attributed on every poll.
+        assert_eq!(newly_counted(Some(ep), Some(me), me), None);
+        assert_eq!(newly_counted(Some(ep), None, me), Some(ep));
+        assert_eq!(newly_counted(None, None, me), None);
+    }
+
+    #[test]
+    fn one_sided_counts_only_after_the_hold() {
+        use OneSided::{TheirsDirect as Theirs, YoursDirect as Yours};
+        let s = 1_000_000_000i128;
+        let mut seen = None;
+        // G4: a 10 s overlap while Steam switches paths never counts.
+        for k in 0..=20 {
+            assert_eq!(
+                one_sided_step(None, &mut seen, Some(Theirs), k * s / 2),
+                OneSidedChange::None
+            );
+        }
+        assert_eq!(
+            one_sided_step(None, &mut seen, None, 11 * s),
+            OneSidedChange::None
+        );
+        assert_eq!(seen, None);
+        // Held 20 s: counted, stamped at its start.
+        for k in 0..40 {
+            let t = 12 * s + k * s / 2;
+            assert_eq!(
+                one_sided_step(None, &mut seen, Some(Theirs), t),
+                OneSidedChange::None
+            );
+        }
+        assert_eq!(
+            one_sided_step(None, &mut seen, Some(Theirs), 32 * s),
+            OneSidedChange::Held(Theirs, 12 * s)
+        );
+        // Stays counted without logging again.
+        assert_eq!(
+            one_sided_step(Some(Theirs), &mut seen, Some(Theirs), 40 * s),
+            OneSidedChange::None
+        );
+        // The other direction: the counted one clears at once, and the new
+        // one waits for its own hold.
+        assert_eq!(
+            one_sided_step(Some(Theirs), &mut seen, Some(Yours), 50 * s),
+            OneSidedChange::Cleared
+        );
+        assert_eq!(
+            one_sided_step(None, &mut seen, Some(Yours), 60 * s),
+            OneSidedChange::None
+        );
+        assert_eq!(
+            one_sided_step(None, &mut seen, Some(Yours), 70 * s),
+            OneSidedChange::Held(Yours, 50 * s)
+        );
+        // Back to both directions on one path: cleared at once.
+        assert_eq!(
+            one_sided_step(Some(Yours), &mut seen, None, 71 * s),
+            OneSidedChange::Cleared
+        );
+    }
+
+    #[test]
+    fn player_endpoints_print_as_hidden() {
         let player = SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 20), 50704);
         let relay = SocketAddrV4::new(Ipv4Addr::new(205, 196, 6, 1), 4380);
         assert_eq!(show_ep(relay, true), relay.to_string());
@@ -2691,6 +4200,191 @@ mod relay_step_tests {
         }
     }
 
+    /// G3: Steam named no relay; one relay endpoint became active
+    /// 0.1 s before the session started. Credited only after the settle
+    /// time, and never when another session started in the window or two
+    /// endpoints fit.
+    #[test]
+    fn an_unnamed_relay_is_timed_to_its_session() {
+        const S: i128 = 1_000_000_000;
+        let a: SocketAddrV4 = "205.196.6.134:4380".parse().unwrap();
+        let b: SocketAddrV4 = "155.133.244.50:4379".parse().unwrap();
+        let start = 3329 * S;
+        let fits = [(a, start - S / 10), (b, 3000 * S)];
+        assert_eq!(
+            timed_relay(start, &[2861 * S], &fits, start + 5 * S),
+            None,
+            "settling"
+        );
+        assert_eq!(
+            timed_relay(start, &[2861 * S], &fits, start + 10 * S),
+            Some(a)
+        );
+        assert_eq!(
+            timed_relay(start, &[start + S], &fits, start + 10 * S),
+            None,
+            "another session started then"
+        );
+        let two = [(a, start), (b, start + S)];
+        assert_eq!(
+            timed_relay(start, &[], &two, start + 10 * S),
+            None,
+            "two fit"
+        );
+        // An endpoint that became active 5 min earlier (another session's).
+        assert_eq!(
+            timed_relay(start, &[], &[(a, start - 300 * S)], start + 10 * S),
+            None
+        );
+    }
+
+    /// G3: a player moved to the next port before the link; the stream
+    /// waiting on the old port is handed over too, not left unclaimed.
+    #[test]
+    fn a_waiting_stream_on_another_port_is_handed_over() {
+        const MS: i128 = 1_000_000;
+        let relay: SocketAddrV4 = "155.133.230.36:4379".parse().unwrap();
+        let old: SocketAddrV4 = "198.51.100.9:30458".parse().unwrap();
+        let new: SocketAddrV4 = "198.51.100.9:30459".parse().unwrap();
+        let id = SteamId(1);
+        let mut peers: HashMap<SteamId, PeerView> = HashMap::new();
+        peers.insert(id, PeerView::new(state(true, relay), 20));
+        let mut unowned = HashMap::new();
+        let mut t = 0;
+        while t < 10_000 * MS {
+            credit_wrapped(&mut peers, &mut unowned, old, 161, t);
+            t += 40 * MS;
+        }
+        peers.get_mut(&id).unwrap().player_link = Some(playerip::Link {
+            ip: *old.ip(),
+            source: playerip::Source::Wrapper,
+        });
+        assert_eq!(
+            credit_wrapped(&mut peers, &mut unowned, new, 161, t),
+            Some(id)
+        );
+        assert!(unowned.is_empty());
+        assert_eq!(peers[&id].wrapped_in.pkts, 251);
+    }
+
+    /// G1/G2: a wrapped-only player's address is linked ~21 s into the
+    /// session. The packets before that wait under the address and are
+    /// handed to the player at the link, and an address nobody claims is
+    /// still logged (without a player) so missed streams show up.
+    #[test]
+    fn wrapped_packets_before_the_link_are_handed_over() {
+        const MS: i128 = 1_000_000;
+        let relay: SocketAddrV4 = "155.133.230.36:4379".parse().unwrap();
+        let addr: SocketAddrV4 = "198.51.100.9:51609".parse().unwrap();
+        let stray: SocketAddrV4 = "203.0.113.7:40000".parse().unwrap();
+        let id = SteamId(1);
+        let mut peers: HashMap<SteamId, PeerView> = HashMap::new();
+        peers.insert(id, PeerView::new(state(true, relay), 20));
+        let mut unowned = HashMap::new();
+        // 20 s of a 12 Hz stream before the link: nobody owns it.
+        let mut t = 0;
+        while t < 20_000 * MS {
+            assert_eq!(credit_wrapped(&mut peers, &mut unowned, addr, 161, t), None);
+            credit_wrapped(&mut peers, &mut unowned, stray, 161, t);
+            t += 83 * MS;
+        }
+        assert!(peers[&id].wrapped_in.reading(t).is_none());
+        assert_eq!(unowned[&addr].pkts, 241);
+        // The link arrives; the next packet takes the waiting stream along.
+        peers.get_mut(&id).unwrap().player_link = Some(playerip::Link {
+            ip: *addr.ip(),
+            source: playerip::Source::Wrapper,
+        });
+        assert_eq!(
+            credit_wrapped(&mut peers, &mut unowned, addr, 161, t),
+            Some(id)
+        );
+        let w = &peers[&id].wrapped_in;
+        assert_eq!(w.pkts, 242);
+        assert!(w.reading(t).is_some_and(|(_, j)| j.is_some()));
+        assert!(!unowned.contains_key(&addr));
+        // Logged: the player's stream with its ID, the stray one without.
+        let dir = std::env::temp_dir().join(format!("ds3sm-wrapped-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let st = Store::open(&dir.join("run.sqlite")).unwrap();
+        log_wrapped(&peers, &mut unowned, &st, t).unwrap();
+        let rows: Vec<(Option<i64>, i64)> = st
+            .conn_for_tests()
+            .prepare("SELECT steam_id, remote_port FROM traffic WHERE role='player_wrapped' ORDER BY remote_port")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        assert_eq!(rows, vec![(None, 40000), (Some(1), 51609)]);
+        // A stray stream silent for over a minute is forgotten.
+        log_wrapped(&peers, &mut unowned, &st, t + 61_000 * MS).unwrap();
+        assert!(unowned.is_empty());
+        drop(st);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Enforcement spares only what a *live* other peer uses: its endpoints,
+    /// and for host rules any of its addresses. A departed peer on the same
+    /// relay endpoint (ports 4379/4380 are reused) doesn't count.
+    #[test]
+    fn enforcement_spares_only_live_peers_targets() {
+        let relay: SocketAddrV4 = "155.133.230.36:4379".parse().unwrap();
+        let home: SocketAddrV4 = "198.51.100.9:51609".parse().unwrap();
+        let (me, other) = (SteamId(1), SteamId(2));
+        let mut peers: HashMap<SteamId, PeerView> = HashMap::new();
+        peers.insert(me, PeerView::new(state(true, relay), 20));
+        peers.insert(other, PeerView::new(state(false, home), 20));
+        assert!(target_in_use(&peers, me, Target::Host(*home.ip())));
+        assert!(target_in_use(
+            &peers,
+            me,
+            Target::Endpoint("198.51.100.9:51609".parse().unwrap())
+        ));
+        // My own targets are never "in use by another".
+        assert!(!target_in_use(&peers, me, Target::Endpoint(relay)));
+        // The other peer relayed on the same endpoint, then left.
+        peers.get_mut(&other).unwrap().relay_eps = vec![relay];
+        assert!(target_in_use(&peers, me, Target::Endpoint(relay)));
+        peers.get_mut(&other).unwrap().state.active = false;
+        assert!(!target_in_use(&peers, me, Target::Endpoint(relay)));
+        assert!(!target_in_use(&peers, me, Target::Host(*home.ip())));
+    }
+
+    /// T5/T6, relay mode B: the relay forwarding packets wrapped with a live
+    /// player's address belongs to that player's session, with any number
+    /// of other relayed players; never for a departed player or an address
+    /// two players share.
+    #[test]
+    fn wrapped_packets_tie_the_relay_to_the_player() {
+        let mut r = Rig::new("sessrelay");
+        let g2: SocketAddrV4 = "198.51.100.9:55032".parse().unwrap();
+        let other: SocketAddrV4 = "155.133.230.52:4379".parse().unwrap();
+        let relay: SocketAddrV4 = "205.196.6.148:4380".parse().unwrap();
+        let (a, b) = (SteamId(1), SteamId(2));
+        r.peers.insert(a, PeerView::new(state(true, g2), 20));
+        r.peers.insert(b, PeerView::new(state(true, other), 20));
+        // Steam's remote for `b` is a relay: not an address of `b`.
+        assert_eq!(peer_with_ip(&r.peers, *other.ip()), None);
+        assert_eq!(peer_with_ip(&r.peers, *g2.ip()), Some(a));
+        add_session_relay(&mut r.peers, a, relay, "wrapper", &r.store).unwrap();
+        add_session_relay(&mut r.peers, a, relay, "wrapper", &r.store).unwrap();
+        // Steam's own remote is never listed again.
+        add_session_relay(&mut r.peers, a, g2, "wrapper", &r.store).unwrap();
+        assert_eq!(r.peers[&a].session_relays, vec![relay]);
+        // The relay is now "in use" by `a`: `b` can't get a rule on it.
+        assert!(target_in_use(&r.peers, b, Target::Endpoint(relay)));
+        // A second player behind the same address: ambiguous.
+        r.peers
+            .insert(SteamId(3), PeerView::new(state(false, g2), 20));
+        assert_eq!(peer_with_ip(&r.peers, *g2.ip()), None);
+        // A departed player gets nothing new.
+        r.peers.get_mut(&a).unwrap().state.active = false;
+        let late: SocketAddrV4 = "205.196.6.134:4380".parse().unwrap();
+        add_session_relay(&mut r.peers, a, late, "wrapper", &r.store).unwrap();
+        assert_eq!(r.peers[&a].session_relays, vec![relay]);
+    }
+
     /// Traffic at `pin`/`pout` packets/s over the 10 s before `T`.
     fn tr(pin: i128, pout: i128, stun: bool) -> Traffic {
         let mut t = Traffic {
@@ -2755,9 +4449,11 @@ mod relay_step_tests {
                 detectors: det.parse().unwrap(),
                 asn: None,
                 geodb: None,
+                geodb2: None,
+                geo_labels: ("GeoIP", ""),
                 home: Some(LatLon {
-                    lat: 48.4,
-                    lon: -123.4,
+                    lat: 48.86,
+                    lon: 2.35,
                 }),
                 lists: &NetLists::default(),
             };
@@ -2824,7 +4520,7 @@ mod relay_step_tests {
         assert_eq!(r.by_endpoint.get(&relay(4380)), Some(&id));
         let g = v.relay_geo.as_ref().unwrap();
         assert_eq!(g.site.map(|p| p.code), Some("sea"));
-        assert!(g.distance_km.unwrap() > 50.0); // Victoria to Seattle site
+        assert!(g.distance_km.unwrap() > 50.0); // Paris to Seattle site
         assert_eq!(v.endpoints(), vec![relay(4379), relay(4380)]);
         assert_eq!(
             r.events("relay_attributed"),
@@ -2940,7 +4636,7 @@ mod relay_step_tests {
     fn e1_layout_finds_the_relay_from_traffic() {
         let mut r = Rig::new("e1");
         let id = SteamId(1);
-        // Steam: relayed, remote = a public, non-relay address (no packets go there).
+        // Steam: relayed, remote = a non-relay address (no packets go there).
         let public = SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 20), 27015);
         r.side.traffic.insert(relay(4380), tr(23, 43, true));
         r.step(&[(id, state(true, public))], "F,P,A,L");
@@ -2948,7 +4644,7 @@ mod relay_step_tests {
         assert_eq!(v.evidence.letters(), "F");
         assert_eq!(v.relay_ip, Some(*relay(0).ip()));
         assert_eq!(v.relay_eps, vec![relay(4380)]);
-        // The relay is placed; the player's location isn't touched here.
+        // The relay is placed; the player's address isn't touched here.
         assert!(v.relay_geo.is_some());
         // Peer leaves: attribution removed and logged.
         r.step(&[], "F,P,A,L");

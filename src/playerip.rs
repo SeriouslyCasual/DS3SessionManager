@@ -47,10 +47,18 @@ fn fits(start: i128, seen: i128) -> bool {
 /// How long starts, sightings and credentials are kept.
 const HISTORY_NS: i128 = 15 * 60 * 1_000_000_000;
 
-/// Which input a link came from.
+/// A credential answered within this long is still in use (Steam checks
+/// about once a second).
+const CRED_LIVE_NS: i128 = 5_000_000_000;
+/// A credential learned from a relay endpoint this shortly before a second
+/// player turned out to share that endpoint may be the newcomer's (G3: the
+/// second session's checks started 3 s before Steam listed it).
+const SHARE_GUARD_NS: i128 = 10_000_000_000;
+
+/// Where a player's address came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Source {
-    /// Steam's own reported remote (a public, non-relay address).
+    /// Steam's own reported remote (direct path).
     Steam,
     /// Connectivity checks naming this PC's credential for the player's
     /// session (exact).
@@ -85,7 +93,7 @@ pub struct Sighting {
     pub source: Source,
 }
 
-/// A player's linked address and its source (`source.exact()` tells whether
+/// A player's address, and how it was found (`source.exact()` tells whether
 /// timing was involved).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Link {
@@ -105,8 +113,15 @@ pub struct Matcher {
     cred_owner: HashMap<Cred, SteamId>,
     /// Credentials seen on endpoints of two different players: never trusted.
     cred_conflict: HashSet<Cred>,
-    /// The newest endpoint whose checks named each credential.
+    /// The endpoint whose checks name each credential (kept while it is
+    /// heard, so a player checking from two addresses doesn't flip).
     cred_ep: HashMap<Cred, (SocketAddrV4, i128)>,
+    /// Every endpoint whose checks named a credential, last heard.
+    cred_eps: HashMap<(Cred, SocketAddrV4), i128>,
+    /// When each credential was last answered.
+    cred_heard: HashMap<Cred, i128>,
+    /// Credentials learned only from a relay endpoint's single reporter, and when.
+    cred_by_endpoint: HashMap<Cred, i128>,
     links: HashMap<SteamId, Link>,
     /// When each player's last session ended: endpoints seen up to then
     /// belonged to that session, not to the player's next one.
@@ -114,12 +129,86 @@ pub struct Matcher {
 }
 
 impl Matcher {
-    /// The player's session ended (Steam no longer lists it). Its link is
-    /// kept, but endpoints seen so far stop counting for the player: E6
-    /// Run 2 counted the previous session's
+    /// The player's session ended (Steam no longer lists it). Its link (the
+    /// player's address) is kept, but endpoints seen so far stop counting as
+    /// the player's direct stream: E6 Run 2 counted the previous session's
     /// VPN exit for 2 s after a re-summon through another exit.
+    /// Its credentials end with it: a check naming one later is not this
+    /// player's (G3: 4 checks 8 min after a session ended were credited).
     pub fn session_ended(&mut self, id: SteamId, t_ns: i128) {
         self.ended.insert(id, t_ns);
+        self.cred_owner.retain(|_, o| *o != id);
+    }
+
+    /// A relay answered a check naming `cred` at `t_ns`.
+    pub fn cred_heard(&mut self, cred: Cred, t_ns: i128) {
+        let e = self.cred_heard.entry(cred).or_insert(t_ns);
+        *e = (*e).max(t_ns);
+    }
+
+    /// Whether `id` owns a credential other than `cred` that is still answered.
+    pub fn has_other_live_cred(&self, id: SteamId, cred: &Cred, t_ns: i128) -> bool {
+        self.cred_owner.iter().any(|(c, o)| {
+            *o == id
+                && c != cred
+                && self
+                    .cred_heard
+                    .get(c)
+                    .is_some_and(|h| t_ns - *h <= CRED_LIVE_NS)
+        })
+    }
+
+    /// A relay's answer naming `cred` arrived on an endpoint Steam reports
+    /// for `id` alone. Weaker than [`Self::relay_credential`]: another
+    /// player's session may use the endpoint before Steam lists it, so a
+    /// player that already has a live credential gets no second one this way.
+    pub fn endpoint_credential(&mut self, id: SteamId, cred: Cred, t_ns: i128) {
+        if self.cred_conflict.contains(&cred) {
+            return;
+        }
+        match self.cred_owner.get(&cred) {
+            Some(o) if *o == id => {}
+            Some(_) => self.relay_credential(id, cred),
+            None if self.has_other_live_cred(id, &cred, t_ns) => {}
+            None => {
+                self.cred_owner.insert(cred, id);
+                self.cred_by_endpoint.insert(cred, t_ns);
+            }
+        }
+    }
+
+    /// Players `ids` were just found sharing one relay endpoint: credentials
+    /// learned from an endpoint shortly before may belong to the newcomer.
+    pub fn endpoint_shared(&mut self, ids: &[SteamId], t_ns: i128) {
+        let recent: Vec<Cred> = self
+            .cred_by_endpoint
+            .iter()
+            .filter(|(c, at)| {
+                t_ns - **at <= SHARE_GUARD_NS
+                    && self.cred_owner.get(*c).is_some_and(|o| ids.contains(o))
+            })
+            .map(|(c, _)| *c)
+            .collect();
+        for c in recent {
+            self.cred_owner.remove(&c);
+            self.cred_by_endpoint.remove(&c);
+        }
+    }
+
+    /// Every endpoint a check naming one of `id`'s credentials came from
+    /// during its current session (a player can check from two addresses;
+    /// G3).
+    pub fn cred_endpoints(&self, id: SteamId) -> Vec<SocketAddrV4> {
+        let since = self.ended.get(&id).copied().unwrap_or(i128::MIN);
+        let mut v: Vec<SocketAddrV4> = self
+            .cred_eps
+            .iter()
+            .filter(|((c, _), t)| self.cred_owner.get(c) == Some(&id) && **t > since)
+            .map(|((_, e), _)| *e)
+            .collect();
+        v.sort();
+        v.dedup();
+        v
     }
 
     /// A relayed player's relay episode started (it became relayed, or Steam
@@ -152,10 +241,21 @@ impl Matcher {
 
     /// A check naming this PC's credential `cred` arrived from `ep`.
     /// Returns `true` the first time this endpoint is seen with it.
+    /// The credential keeps its endpoint while that one is still heard, so a
+    /// player checking from two addresses at once doesn't flip its link every
+    /// poll (G3: 200 links in 100 s); a port change on the same address
+    /// moves at once.
     pub fn player_credential(&mut self, ep: SocketAddrV4, cred: Cred, t_ns: i128) -> bool {
-        let new = self.cred_ep.get(&cred).is_none_or(|(e, _)| *e != ep);
-        if new || self.cred_ep.get(&cred).is_some_and(|(_, t)| t_ns > *t) {
-            self.cred_ep.insert(cred, (ep, t_ns));
+        let new = self.cred_eps.insert((cred, ep), t_ns).is_none();
+        match self.cred_ep.get(&cred).copied() {
+            Some((e, t)) if e == ep => {
+                self.cred_ep.insert(cred, (ep, t.max(t_ns)));
+            }
+            Some((e, t)) if e.ip() != ep.ip() && t_ns - t <= CRED_LIVE_NS => {}
+            Some((_, t)) if t_ns < t => {}
+            _ => {
+                self.cred_ep.insert(cred, (ep, t_ns));
+            }
         }
         new
     }
@@ -239,6 +339,10 @@ impl Matcher {
             self.sightings.iter().map(|s| (s.ep, s.source)).collect();
         self.seen.retain(|k| live.contains(k));
         self.cred_ep.retain(|_, (_, t)| now_ns - *t <= HISTORY_NS);
+        self.cred_eps.retain(|_, t| now_ns - *t <= HISTORY_NS);
+        self.cred_heard.retain(|_, t| now_ns - *t <= HISTORY_NS);
+        self.cred_by_endpoint
+            .retain(|c, _| self.cred_owner.contains_key(c));
         let mut made = Vec::new();
         // Exact links first.
         let ids: HashSet<SteamId> = self
@@ -332,7 +436,7 @@ mod tests {
         see(&mut m, 20, 16597, 99, Source::Direct);
         m.resolve(130 * S);
         assert_eq!(m.direct_endpoint(SteamId(1)), Some(ep(20, 16597)));
-        // The session ends; the link is kept...
+        // The session ends; the player's address is still known...
         m.session_ended(SteamId(1), 200 * S);
         assert_eq!(m.link(SteamId(1)).map(|l| l.ip), Some(ip(20)));
         // ...but the old stream no longer counts for the next session.
@@ -438,6 +542,68 @@ mod tests {
         assert_eq!(m.direct_endpoint(SteamId(2)), Some(ep(41, 56844)));
     }
 
+    /// G3: a second player's session used a relay endpoint 3 s before Steam
+    /// listed it, while the first player was its only reporter. The first
+    /// player's own credential was still answering, so the newcomer's
+    /// credential must not become the first player's.
+    #[test]
+    fn a_second_live_credential_on_one_endpoint_is_not_taken() {
+        let mut m = Matcher::default();
+        m.endpoint_credential(SteamId(1), cred(1), 100 * S);
+        m.cred_heard(cred(1), 104 * S);
+        m.endpoint_credential(SteamId(1), cred(2), 105 * S);
+        assert_eq!(m.owner_of(&cred(1)), Some(SteamId(1)));
+        assert_eq!(m.owner_of(&cred(2)), None);
+        assert!(m.has_other_live_cred(SteamId(1), &cred(2), 105 * S));
+        // Once the first credential has gone quiet, a new one is a renewal.
+        m.endpoint_credential(SteamId(1), cred(2), 120 * S);
+        assert_eq!(m.owner_of(&cred(2)), Some(SteamId(1)));
+    }
+
+    #[test]
+    fn sharing_revokes_credentials_learned_just_before() {
+        let mut m = Matcher::default();
+        m.endpoint_credential(SteamId(1), cred(1), 100 * S);
+        m.endpoint_credential(SteamId(1), cred(2), 200 * S);
+        m.endpoint_shared(&[SteamId(1), SteamId(2)], 203 * S);
+        assert_eq!(m.owner_of(&cred(1)), Some(SteamId(1)), "long held");
+        assert_eq!(m.owner_of(&cred(2)), None, "may be the newcomer's");
+        // An exact source still names it later.
+        m.relay_credential(SteamId(2), cred(2));
+        assert_eq!(m.owner_of(&cred(2)), Some(SteamId(2)));
+    }
+
+    #[test]
+    fn credentials_end_with_the_session() {
+        let mut m = Matcher::default();
+        m.relay_credential(SteamId(1), cred(1));
+        m.session_ended(SteamId(1), 50 * S);
+        assert_eq!(m.owner_of(&cred(1)), None);
+    }
+
+    /// G3: one player's checks came from two addresses at once; the link
+    /// flipped every poll. It stays on the first while that one is heard,
+    /// and both endpoints are known as the player's.
+    #[test]
+    fn checks_from_two_addresses_do_not_flip_the_link() {
+        let mut m = Matcher::default();
+        m.relay_credential(SteamId(1), cred(1));
+        for i in 0..20 {
+            m.player_credential(ep(40, 64374), cred(1), (100 + i) * S);
+            m.player_credential(ep(41, 64372), cred(1), (100 + i) * S + S / 2);
+            m.resolve((100 + i) * S + S / 2);
+            assert_eq!(m.link(SteamId(1)).map(|l| l.ip), Some(ip(40)));
+        }
+        assert_eq!(
+            m.cred_endpoints(SteamId(1)),
+            vec![ep(40, 64374), ep(41, 64372)]
+        );
+        // The first address goes quiet: the link moves.
+        m.player_credential(ep(41, 64372), cred(1), 130 * S);
+        m.resolve(130 * S);
+        assert_eq!(m.link(SteamId(1)).map(|l| l.ip), Some(ip(41)));
+    }
+
     #[test]
     fn a_credential_on_two_players_endpoints_is_never_trusted() {
         let mut m = Matcher::default();
@@ -458,7 +624,7 @@ mod tests {
         see(&mut m, 20, 1, 100, Source::Direct);
         m.resolve(125 * S);
         assert_eq!(m.link(SteamId(1)).map(|l| l.source), Some(Source::Direct));
-        // Steam reports a public, non-relay remote.
+        // Steam reports the player's address while direct.
         m.steam_reported(SteamId(1), ip(40), 200 * S);
         assert_eq!(m.resolve(200 * S).len(), 1);
         assert_eq!(m.link(SteamId(1)).map(|l| l.ip), Some(ip(40)));

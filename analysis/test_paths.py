@@ -170,7 +170,7 @@ class Episodes(unittest.TestCase):
 
     def test_e5_inflation(self):
         # 1000 km away, accuracy 20 km: bound 10.007 ms; min RTT 1.0 is below it here, the ratio is still computed.
-        make_run(self.db, peer_ip=WAN, geo=("CA", "X", 49.0, -123.0, 20, 1000.0, 10.007))
+        make_run(self.db, peer_ip=WAN, geo=("FR", "X", 48.86, 2.35, 20, 1000.0, 10.007))
         run, eps, geo = paths.load_run(self.db, 5 * S)
         infl = paths.inflation(eps, {(run, k): v for k, v in geo.items()}, None, 10)
         self.assertEqual(len(infl), 1)
@@ -179,8 +179,8 @@ class Episodes(unittest.TestCase):
         self.assertAlmostEqual(r["inflation_min"], 1.0 / 10.007, places=4)
         self.assertFalse(r["coarse"])
         # --home-lat/--home-lon recomputes the distance from the stored coordinates.
-        infl = paths.inflation(eps, {(run, k): v for k, v in geo.items()}, (49.0, -122.9), 10)
-        self.assertAlmostEqual(infl[0]["distance_km"], paths.great_circle_km(49, -122.9, 49, -123), places=6)
+        infl = paths.inflation(eps, {(run, k): v for k, v in geo.items()}, (48.86, 2.45), 10)
+        self.assertAlmostEqual(infl[0]["distance_km"], paths.great_circle_km(48.86, 2.45, 48.86, 2.35), places=6)
         self.assertTrue(infl[0]["coarse"])  # 20 km accuracy vs ~7 km distance
 
     def test_no_jitter_without_a_game_rate_stream(self):
@@ -194,7 +194,7 @@ class Episodes(unittest.TestCase):
 
     def test_player_direct_stream_gives_jitter_not_no_reply(self):
         # E6: the relay carries only check replies (~2/s); the player's own
-        # address carries the game stream, plus checks of ours that go unanswered.
+        # address carries the game stream, plus this PC's checks that go unanswered.
         make_run(self.db, pps=2.0)
         db = sqlite3.connect(self.db)
         for sec in range(60, 120, 5):
@@ -213,7 +213,7 @@ class Episodes(unittest.TestCase):
         self.assertAlmostEqual(r["rtt_p50"], 22.0)
 
     def test_e5_leaves_out_listed_networks(self):
-        make_run(self.db, peer_ip=WAN, geo=("CA", "X", 49.0, -123.0, 20, 1000.0, 10.007))
+        make_run(self.db, peer_ip=WAN, geo=("FR", "X", 48.86, 2.35, 20, 1000.0, 10.007))
         db = sqlite3.connect(self.db)
         db.execute("INSERT INTO event VALUES (?, 'player_network', ?)", (S, f"{PEER} inflated_ping 120.0 10.0"))
         db.commit()
@@ -232,14 +232,14 @@ class Episodes(unittest.TestCase):
         lst = paths.CidrList("# c\n203.0.113.0/24\n2001:db8::/32\nbad\n")
         self.assertIn("203.0.113.7", lst)
         self.assertNotIn("203.0.114.1", lst)
-        make_run(self.db, peer_ip=WAN, geo=("CA", "X", 49.0, -123.0, 20, 1000.0, 10.007))
+        make_run(self.db, peer_ip=WAN, geo=("FR", "X", 48.86, 2.35, 20, 1000.0, 10.007))
         run, eps, geo = paths.load_run(self.db, 5 * S)
         g = {(run, k): v for k, v in geo.items()}
         paths.label_from_lists(eps, g, None, paths.CidrList(WAN + "/32"))
         self.assertEqual(paths.inflation(eps, g, None, 10), [])
 
     def test_unknown_accuracy_is_not_called_precise(self):
-        make_run(self.db, peer_ip=WAN, geo=("CA", "X", 49.0, -123.0, None, 1000.0, 10.007))
+        make_run(self.db, peer_ip=WAN, geo=("FR", "X", 48.86, 2.35, None, 1000.0, 10.007))
         run, eps, geo = paths.load_run(self.db, 5 * S)
         infl = paths.inflation(eps, {(run, k): v for k, v in geo.items()}, None, 10)
         self.assertIsNone(infl[0]["coarse"])

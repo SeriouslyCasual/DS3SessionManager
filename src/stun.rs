@@ -155,6 +155,11 @@ impl StunMatcher {
         }
     }
 
+    /// The payload size treated as a check reply.
+    pub fn reply_size(&self) -> u32 {
+        self.cfg.reply_size
+    }
+
     /// Counters for one peer (all zeros if it has never been seen).
     ///
     /// `.get()` returns `Option<&EndpointCounters>`, `.copied()` turns that

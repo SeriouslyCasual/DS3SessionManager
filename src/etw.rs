@@ -245,12 +245,11 @@ impl ByteOrder {
     }
 }
 
-/// A running kernel trace. Stops when dropped.
 /// A running kernel trace. Dropping it stops the trace (ferrisetw's
 /// `KernelTrace` implements `Drop`).
 ///
 /// The field `_trace` starts with `_` because it's never read. It's only kept
-/// it alive: if it were dropped, the trace would stop.
+/// to keep the trace alive: if it were dropped, the trace would stop.
 pub struct UdpTrace {
     _trace: KernelTrace,
     /// PIDs whose events are forwarded (the game, plus this process for calibration).

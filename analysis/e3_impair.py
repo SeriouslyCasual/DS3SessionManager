@@ -72,7 +72,7 @@ class Condition:
         return self.value * (2 if self.dirs == "both" else 1)
 
     def expected_loss(self) -> float:
-        """Share of our checks that should go unanswered: a check fails if the
+        """Share of this PC's checks that should go unanswered: a check fails if the
         request is dropped on the way out or the reply on the way in."""
         if self.kind != "drop":
             return 0.0

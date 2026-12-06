@@ -382,7 +382,7 @@ def sibling_report(udps: list[Udp], endpoint: tuple[str, int]) -> list[dict]:
 
     For each: packets/s each way, raw and unwrapped size histograms, wrapper
     overhead, message types, and the local turnaround for relayed checks
-    (the other player's binding request, unwrapped, to our response, by
+    (the other player's binding request, unwrapped, to this PC's response, by
     transaction ID).
     """
     by_port: dict[tuple[str, int], list[tuple[int, str, Udp]]] = defaultdict(list)
@@ -503,7 +503,7 @@ class TruthResult:
 
 
 def pair_by_txid(dg: list[Dgram]) -> TruthResult:
-    """Pair our outbound binding requests with inbound responses by transaction ID.
+    """Pair this PC's outbound binding requests with inbound responses by transaction ID.
 
     For a retransmitted request the first send is used (what ds3sm's
     old oldest-outstanding rule would also pick) and the pair is marked.

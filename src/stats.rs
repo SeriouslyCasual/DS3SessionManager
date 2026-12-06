@@ -2,8 +2,8 @@
 //!
 //! # The networking idea
 //!
-//! A single ping sample is noisy, so the code keeps a sliding window of the last N
-//! samples and summarise it:
+//! A single ping sample is noisy, so the code keeps a sliding window of the
+//! last N samples and summarises it:
 //! - **median**: the typical RTT, unaffected by one-off spikes;
 //! - **p95**: the 95th percentile, "how bad does it get". Lag spikes live in
 //!   this tail;

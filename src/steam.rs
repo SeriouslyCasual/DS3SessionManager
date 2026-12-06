@@ -10,7 +10,9 @@
 //!    them.
 //! 3. Ask `ISteamNetworking::GetP2PSessionState` (Steam's older P2P API,
 //!    which DS3 uses) about each candidate. Players with an active or
-//!    connecting session are the game's current peers.
+//!    connecting session are the game's current peers. The monitor adds
+//!    candidates the coplay list misses: every blocked account
+//!    (`active_peers_with`).
 //!
 //! Why can a *second* program see the game's sessions? Valve doesn't document
 //! it. Both programs talk to the same Steam client under the same AppID, and
@@ -176,18 +178,71 @@ impl Steam {
         })
     }
 
-    /// Coplay peers that currently have an active or connecting P2P session.
-    // An iterator chain reads like a sentence:
-    //   coplay list → not me → that has a session (filter_map keeps the Somes,
-    //   pairing id with state) → that's live → collect into a Vec.
-    pub fn active_peers(&self) -> Vec<(SteamId, P2PState)> {
+    /// Coplay peers that currently have an active or connecting P2P session,
+    /// also asking Steam about `extra` accounts that may be missing from the
+    /// coplay list, and returning which live ones were. T7 (2026-11-28): a
+    /// blocked player who had never been met unblocked was never on the
+    /// coplay list (the game doesn't add a blocked player there), so ds3sm
+    /// never asked Steam about them and read "no session" while the bypass
+    /// let them into the world. Asking about every blocked account closes
+    /// that.
+    pub fn active_peers_with(
+        &self,
+        extra: &[SteamId],
+    ) -> (Vec<(SteamId, P2PState)>, HashSet<SteamId>) {
         let me = self.local_id();
-        self.coplay_list()
+        let coplay: HashSet<SteamId> = self.coplay_list().into_iter().collect();
+        let mut ids: Vec<SteamId> = coplay.iter().copied().collect();
+        ids.extend(extra.iter().filter(|id| !coplay.contains(id)));
+        ids.sort();
+        ids.dedup();
+        let live: Vec<(SteamId, P2PState)> = ids
             .into_iter()
-            .filter(|id| *id != me)
+            .filter(|id| *id != me && id.0 != 0)
             .filter_map(|id| self.p2p_state(id).map(|s| (id, s)))
             .filter(|(_, s)| s.active || s.connecting)
+            .collect();
+        let off = live
+            .iter()
+            .map(|(id, _)| *id)
+            .filter(|id| !coplay.contains(id))
+            .collect();
+        (live, off)
+    }
+
+    /// The accounts this account has blocked on Steam (Steam's "ignored"
+    /// friends, see [`Self::i_blocked`]).
+    pub fn blocked_list(&self) -> Vec<SteamId> {
+        use sys::EFriendFlags as F;
+        let flags = (F::k_EFriendFlagBlocked.0
+            | F::k_EFriendFlagIgnored.0
+            | F::k_EFriendFlagIgnoredFriend.0) as std::os::raw::c_int;
+        // SAFETY: valid interface pointer; plain integer arguments and results.
+        let n = unsafe { sys::SteamAPI_ISteamFriends_GetFriendCount(self.friends, flags) };
+        (0..n.max(0))
+            .map(|i| {
+                SteamId(unsafe {
+                    sys::SteamAPI_ISteamFriends_GetFriendByIndex(self.friends, i, flags)
+                })
+            })
+            .filter(|id| id.0 != 0)
             .collect()
+    }
+
+    /// Whether **this** account has blocked `id` on Steam. Steam calls a
+    /// block "ignored" (`Ignored`, or `IgnoredFriend` for a blocked friend);
+    /// `Blocked` is an older value kept for completeness. No Steam call says
+    /// whether `id` has blocked this account.
+    pub fn i_blocked(&self, id: SteamId) -> bool {
+        use sys::EFriendRelationship as R;
+        // SAFETY: valid interface pointer; returns a plain enum value.
+        let r = unsafe { sys::SteamAPI_ISteamFriends_GetFriendRelationship(self.friends, id.0) };
+        matches!(
+            r,
+            R::k_EFriendRelationshipIgnored
+                | R::k_EFriendRelationshipIgnoredFriend
+                | R::k_EFriendRelationshipBlocked
+        )
     }
 
     /// Persona name if Steam has it cached. Asks Steam to fetch it otherwise
