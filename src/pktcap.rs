@@ -17,7 +17,8 @@
 //! - from any other public address: the credential in a connectivity check
 //!   (a 56-byte binding request), which ties that address to a session;
 //! - **exact ping**: this PC's own checks (send path) and their answers,
-//!   paired by the check's 16-byte transaction ID (see [`Pairer`]).
+//!   paired by the check's 16-byte transaction ID (see [`Pairer`]), on
+//!   public paths and to a player on the same LAN (see [`on_frame`]).
 //!
 //! Every other byte, and every other packet, is dropped in the callback.
 //! Nothing but [`Seen`] values (time, addresses, credentials, RTT) leaves it.
@@ -33,7 +34,7 @@
 //! Off with `monitor --no-relay-header`.
 
 use std::collections::HashMap;
-use std::net::SocketAddrV4;
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, channel};
@@ -199,6 +200,90 @@ fn classify(frame: &[u8], t_ns: i128) -> Option<Seen> {
     })
 }
 
+/// One captured frame, either way: this PC's checks go to `pairer`; a
+/// received frame yields what [`classify`] reads and any exact RTT.
+///
+/// Direction from the addresses: this PC sits behind a home router, so a
+/// private source with a public destination is this PC sending, and a
+/// public source is a packet received. (A PC with a public address of its
+/// own isn't supported by the exact features yet.) When both ends are
+/// non-public (a player on the same LAN or a virtual LAN), the routing
+/// table decides: `source_toward(ip)` is the address this PC sends from to
+/// reach `ip`, so only an end that is this PC's own address counts as this
+/// PC. A check between two other hosts, or one the table can't place, is
+/// dropped. [`classify`] still ignores LAN senders: a LAN address isn't a
+/// player's public address, so LAN checks give RTT only.
+fn on_frame(
+    frame: &[u8],
+    t_ns: i128,
+    pairer: &mut Pairer,
+    source_toward: &mut impl FnMut(Ipv4Addr) -> Option<Ipv4Addr>,
+) -> [Option<Seen>; 2] {
+    let Some(u) = gturn::frame_udp(frame) else {
+        return [None, None];
+    };
+    let (src, dst) = (*u.src.ip(), *u.dst.ip());
+    let private = |ip: Ipv4Addr| geo::is_non_public(ip.into());
+    if private(src) {
+        if !private(dst) {
+            pairer.sent(frame, t_ns);
+            return [None, None];
+        }
+        // Only checks are worth a routing lookup; other LAN traffic is common.
+        if src == dst || gturn::check_username(u.payload).is_none() {
+            return [None, None];
+        }
+        if source_toward(dst) == Some(src) {
+            pairer.sent(frame, t_ns);
+            return [None, None];
+        }
+        if source_toward(src) != Some(dst) {
+            return [None, None];
+        }
+    }
+    [classify(frame, t_ns), pairer.answered(&u, t_ns)]
+}
+
+/// How long a routing answer is reused.
+const ROUTE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+/// Bound on remembered routing answers.
+const MAX_ROUTES: usize = 256;
+
+/// This PC's source address toward a LAN address, from the routing table,
+/// remembered for [`ROUTE_TTL`] (checks arrive a few times a second).
+#[derive(Default)]
+struct Routes {
+    cache: HashMap<Ipv4Addr, (Option<Ipv4Addr>, std::time::Instant)>,
+}
+
+impl Routes {
+    fn source_toward(&mut self, ip: Ipv4Addr) -> Option<Ipv4Addr> {
+        let now = std::time::Instant::now();
+        if let Some(&(src, at)) = self.cache.get(&ip)
+            && now.duration_since(at) < ROUTE_TTL
+        {
+            return src;
+        }
+        if self.cache.len() >= MAX_ROUTES {
+            self.cache.clear();
+        }
+        let src = route_source(ip);
+        self.cache.insert(ip, (src, now));
+        src
+    }
+}
+
+/// Ask the routing table which local address reaches `ip`: connecting a UDP
+/// socket picks the route and source address but sends nothing.
+fn route_source(ip: Ipv4Addr) -> Option<Ipv4Addr> {
+    let s = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    s.connect((ip, 9)).ok()?;
+    match s.local_addr().ok()? {
+        std::net::SocketAddr::V4(a) if !a.ip().is_unspecified() => Some(*a.ip()),
+        _ => None,
+    }
+}
+
 /// Windows Packet Monitor, started and stopped by ds3sm when it isn't
 /// already running (`pktmon.exe`, built into Windows 10 2004 and later).
 ///
@@ -327,6 +412,7 @@ pub fn listen() -> Result<Capture> {
     let found = Arc::new(AtomicU64::new(0));
     let (ev, fd) = (Arc::clone(&events), Arc::clone(&found));
     let mut pairer = Pairer::default();
+    let mut routes = Routes::default();
     let callback = move |record: &EventRecord, locator: &SchemaLocator| {
         if record.event_id() != EVENT_PACKET {
             return;
@@ -340,18 +426,10 @@ pub fn listen() -> Result<Capture> {
             return;
         };
         let t_ns = (record.raw_timestamp() - FILETIME_UNIX_EPOCH) as i128 * 100;
-        let Some(u) = gturn::frame_udp(&frame) else {
-            return;
-        };
-        // Direction from the addresses: this PC sits behind a home router,
-        // so its own side is a private address. (A PC with a public address
-        // of its own isn't supported by the exact features yet.)
-        if geo::is_non_public((*u.src.ip()).into()) {
-            pairer.sent(&frame, t_ns);
-            return;
-        }
-        let rtt = pairer.answered(&u, t_ns);
-        for seen in [classify(&frame, t_ns), rtt].into_iter().flatten() {
+        let seen = on_frame(&frame, t_ns, &mut pairer, &mut |ip| {
+            routes.source_toward(ip)
+        });
+        for seen in seen.into_iter().flatten() {
             fd.fetch_add(1, Ordering::Relaxed);
             let _ = tx.send(seen);
         }
@@ -566,7 +644,8 @@ mod tests {
                 cred: mine
             })
         );
-        // A relay's request, a player's answer, or a LAN check: nothing.
+        // A relay's request, a player's answer, or a LAN check (a LAN
+        // address isn't a player's public address): nothing.
         let r = ether(far, me(), &check(BINDING_REQUEST, &mine, &relays, false));
         assert_eq!(classify(&r, 3), None);
         let a = ether(
@@ -578,5 +657,135 @@ mod tests {
         let lan = SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 15), 50000);
         let l = ether(lan, me(), &check(BINDING_REQUEST, &mine, &theirs, false));
         assert_eq!(classify(&l, 3), None);
+    }
+
+    const MS: i128 = 1_000_000;
+    const MINE: [u8; 16] = *b"Lq3vR8nWx2YbKd7T";
+    const THEIRS: [u8; 16] = *b"Hs9eM4pZc6UfJa1N";
+
+    fn lan_peer() -> SocketAddrV4 {
+        SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 15), 50000)
+    }
+
+    /// The routing table of a PC at `me()` on 192.168.1.0/24: every address
+    /// there, its own included, is reached from `me()`.
+    fn lan_routes(ip: Ipv4Addr) -> Option<Ipv4Addr> {
+        (ip.octets()[..3] == [192, 168, 1]).then_some(*me().ip())
+    }
+
+    /// A check of type `t` with transaction ID `[id; 16]`.
+    fn check_id(t: u16, receiver: &[u8; 16], sender: &[u8; 16], id: u8) -> Vec<u8> {
+        let mut c = check(t, receiver, sender, t == BINDING_SUCCESS);
+        c[4..20].copy_from_slice(&[id; 16]);
+        c
+    }
+
+    fn feed(p: &mut Pairer, src: SocketAddrV4, dst: SocketAddrV4, c: &[u8], t: i128) -> Vec<Seen> {
+        on_frame(&ether(src, dst, c), t, p, &mut lan_routes)
+            .into_iter()
+            .flatten()
+            .collect()
+    }
+
+    #[test]
+    fn lan_checks_pair_by_transaction_id() {
+        let mut p = Pairer::default();
+        let req = check_id(BINDING_REQUEST, &THEIRS, &MINE, 7);
+        assert!(feed(&mut p, me(), lan_peer(), &req, 0).is_empty());
+        let ans = check_id(BINDING_SUCCESS, &THEIRS, &MINE, 7);
+        assert_eq!(
+            feed(&mut p, lan_peer(), me(), &ans, 3 * MS),
+            vec![Seen::Rtt {
+                t_ns: 3 * MS,
+                remote: lan_peer(),
+                cred: MINE,
+                rtt_ns: 3 * MS
+            }]
+        );
+    }
+
+    /// 250 ms of added lag each way on a LAN: answers come ~522 ms after each
+    /// check, past the next check. Pairing by ID still gets them right.
+    #[test]
+    fn lan_checks_past_the_interval_are_not_aliased() {
+        let mut p = Pairer::default();
+        let req = |id| check_id(BINDING_REQUEST, &THEIRS, &MINE, id);
+        let ans = |id| check_id(BINDING_SUCCESS, &THEIRS, &MINE, id);
+        feed(&mut p, me(), lan_peer(), &req(1), 0);
+        feed(&mut p, me(), lan_peer(), &req(2), 487 * MS);
+        let rtt = |s: Vec<Seen>| match s[..] {
+            [Seen::Rtt { rtt_ns, .. }] => rtt_ns,
+            _ => panic!("no RTT: {s:?}"),
+        };
+        assert_eq!(
+            rtt(feed(&mut p, lan_peer(), me(), &ans(1), 522 * MS)),
+            522 * MS
+        );
+        assert_eq!(
+            rtt(feed(&mut p, lan_peer(), me(), &ans(2), 1009 * MS)),
+            522 * MS
+        );
+    }
+
+    /// Checks between two other LAN hosts: neither end is this PC.
+    #[test]
+    fn lan_checks_between_other_hosts_give_nothing() {
+        let mut p = Pairer::default();
+        let a = SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 20), 50001);
+        let b = SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 21), 50002);
+        let req = check_id(BINDING_REQUEST, &THEIRS, &MINE, 3);
+        let ans = check_id(BINDING_SUCCESS, &THEIRS, &MINE, 3);
+        assert!(feed(&mut p, a, b, &req, 0).is_empty());
+        assert!(feed(&mut p, b, a, &ans, 2 * MS).is_empty());
+        assert!(p.pending.is_empty());
+        // Nor when the routing table can't place either end.
+        let mut none = |_: Ipv4Addr| None;
+        let f = ether(me(), lan_peer(), &req);
+        assert_eq!(on_frame(&f, 0, &mut p, &mut none), [None, None]);
+        assert!(p.pending.is_empty());
+    }
+
+    /// The peer's check and this PC's answer give no RTT (it would be this
+    /// PC's own answer time); this PC's own checks still do.
+    #[test]
+    fn lan_peer_checks_answered_by_this_pc_give_no_rtt() {
+        let mut p = Pairer::default();
+        let theirs = check_id(BINDING_REQUEST, &MINE, &THEIRS, 9);
+        let reply = check_id(BINDING_SUCCESS, &MINE, &THEIRS, 9);
+        assert!(feed(&mut p, lan_peer(), me(), &theirs, 0).is_empty());
+        assert!(feed(&mut p, me(), lan_peer(), &reply, MS).is_empty());
+        assert!(p.pending.is_empty());
+        let ours = check_id(BINDING_REQUEST, &THEIRS, &MINE, 10);
+        let back = check_id(BINDING_SUCCESS, &THEIRS, &MINE, 10);
+        feed(&mut p, me(), lan_peer(), &ours, 10 * MS);
+        assert_eq!(
+            feed(&mut p, lan_peer(), me(), &back, 14 * MS),
+            vec![Seen::Rtt {
+                t_ns: 14 * MS,
+                remote: lan_peer(),
+                cred: MINE,
+                rtt_ns: 4 * MS
+            }]
+        );
+    }
+
+    /// The public cases don't consult the routing table.
+    #[test]
+    fn public_paths_need_no_routing_lookup() {
+        let mut p = Pairer::default();
+        let mut never = |_: Ipv4Addr| -> Option<Ipv4Addr> { panic!("routing lookup") };
+        let req = check_id(BINDING_REQUEST, &THEIRS, &MINE, 4);
+        let ans = check_id(BINDING_SUCCESS, &THEIRS, &MINE, 4);
+        on_frame(&ether(me(), player(), &req), 0, &mut p, &mut never);
+        let got = on_frame(&ether(player(), me(), &ans), 40 * MS, &mut p, &mut never);
+        assert_eq!(
+            got[1],
+            Some(Seen::Rtt {
+                t_ns: 40 * MS,
+                remote: player(),
+                cred: MINE,
+                rtt_ns: 40 * MS
+            })
+        );
     }
 }
