@@ -29,6 +29,13 @@
 </a>
 </div>
 
+<div class="download">
+<svg class="download-icon" viewBox="0 0 64 64" aria-hidden="true"><rect x="0.5" y="0.5" width="63" height="63" rx="13.5" fill="#1E1B17" stroke="#3A342C"/><g fill="none" stroke-width="3" stroke-linecap="round"><path d="M9.37 21.37A32 32 0 0 1 54.63 21.37" stroke="#5F584D"/><path d="M15.03 27.03A24 24 0 0 1 48.97 27.03" stroke="#9A9282"/></g><path fill="#E07B39" fill-rule="evenodd" d="M32 25c1.9 7.6 9.5 9.5 9.5 19a9.5 9.5 0 0 1-19 0c0-3.8 1.9-5.7 3.8-7.6 0 3.8 1.9 5.7 3.8 5.7 1.9-5.7-1.9-9.5 1.9-17.1zM32 37.25c.95 3.8 4.75 4.75 4.75 9.5a4.75 4.75 0 0 1-9.5 0c0-1.9.95-2.85 1.9-3.8 0 1.9.95 2.85 1.9 2.85.95-2.85-.95-4.75.95-8.55z"/></svg>
+<div class="download-text"><b>ds3sm 0.1.0-beta.2</b><span>Beta · Windows 10 or 11, 64-bit · zip, 72 MB</span></div>
+<a class="btn" href="https://github.com/SeriouslyCasual/DS3SessionManager/releases/tag/v0.1.0-beta.2"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 2v9M5 7.5 9 11.5l4-4M3 15h12"/></svg>Download</a>
+</div>
+<p class="download-note">Not signed: <a href="https://github.com/SeriouslyCasual/DS3SessionManager/blob/main/guides/user-guide.md#check-the-download">check the SHA-256</a> first. Reading the game is optional and at your own risk. Steps are in the <a href="https://github.com/SeriouslyCasual/DS3SessionManager/blob/main/guides/user-guide.md">user guide</a>.</p>
+
 <figure class="fig">
 <picture><source media="(max-width: 760px)" srcset="figures/paths-narrow.svg"><img src="figures/paths.svg" alt="Diagram of two pairs of players. Short path over a mobile hotspot: direct 46 ms, relayed 134 ms. Path of about 11,000 km: relayed 185 to 187 ms, direct 201 to 205 ms."></picture>
 <figcaption>A relay added 88 ms on the short path, and was faster than every direct path observed on the long one. Details are in <a href="experiments/e4.html">E4</a>.</figcaption>
@@ -73,7 +80,5 @@ Controlled experiments then tested the accuracy of these measurements, compared 
 | Experiments and analysis (E1–E8) | ✓ Complete |
 
 Since the research, ds3sm has become a window program for players. It can read the game (character names, levels, equipment), leave a session or refresh the game's block list, keep blocked players out with Windows Firewall rules, keep a player history, check your own connection, and show an optional overlay. [How it works](how-it-works.md) has the outline.
-
-**Download.** The first public beta for Windows is on the [release page](https://github.com/SeriouslyCasual/DS3SessionManager/releases/tag/v0.1.0-beta.2); the [README](https://github.com/SeriouslyCasual/DS3SessionManager#readme) has the requirements and the [user guide](https://github.com/SeriouslyCasual/DS3SessionManager/blob/main/guides/user-guide.md) the steps.
 
 The measurement tool itself is open source: [github.com/SeriouslyCasual/DS3SessionManager](https://github.com/SeriouslyCasual/DS3SessionManager).

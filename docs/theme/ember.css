@@ -163,6 +163,17 @@ dl.meta dd.q { font: italic 400 1.95rem/1.45 var(--serif-font); color: var(--emb
 .card-title { font: 700 1.9rem/1.25 var(--title-font); color: var(--ember-bone); }
 .card-text { font-size: 1.45rem; line-height: 1.5; color: var(--ember-mute); }
 
+/* ---------- download bar ---------- */
+.download { display: flex; align-items: center; gap: 16px; padding: 14px 18px; background: var(--ember-panel); border: 1px solid var(--ember-line); border-left: 3px solid var(--ember); border-radius: 4px; }
+.download-icon { width: 44px; height: 44px; flex: none; }
+.download-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.download-text b { font: 700 1.9rem/1.25 var(--title-font); }
+.download-text span { color: var(--ember-mute); font-size: 1.4rem; }
+.content main .download a.btn { display: inline-flex; align-items: center; justify-content: center; gap: 10px; padding: 11px 22px; border: 1px solid var(--ember); border-radius: 4px; background: var(--ember); color: #15130F; font: 600 1.6rem/1.2 "Open Sans", sans-serif; text-decoration: none; white-space: nowrap; }
+.content main .download a.btn:hover { background: var(--ember-hi); border-color: var(--ember-hi); }
+.download a.btn svg { width: 18px; height: 18px; flex: none; }
+.download-note { color: var(--ember-mute); font-size: 1.4rem; margin: 10px 0 28px; }
+
 /* ---------- findings ledger ---------- */
 .ledger { border-top: 1px solid var(--ember-line); }
 .ledger > div { display: grid; grid-template-columns: 140px 1fr; gap: 20px; padding: 14px 0; border-bottom: 1px solid var(--ember-line); align-items: baseline; }
@@ -205,6 +216,8 @@ figure.fig figcaption b { color: var(--ember-bone); }
   .content h2 { font-size: 2.1rem; }
   .hero .lede { font-size: 1.8rem; }
   .cards { grid-template-columns: 1fr; }
+  .download { flex-wrap: wrap; }
+  .content main .download a.btn { flex: 1 1 100%; }
   figure.fig { padding: 16px 12px 12px; }
   .ledger > div { grid-template-columns: 1fr; gap: 6px; }
   dl.meta { grid-template-columns: 1fr; gap: 4px; }
@@ -216,7 +229,8 @@ figure.fig figcaption b { color: var(--ember-bone); }
 @media print {
   html, html.light, html.rust, html.coal, html.navy, html.ayu { --bg: #fff; --fg: #000; --links: #000; --ember-bone: #000; --ember-mute: #333; --ember-line: #999; --ember-panel: #fff; --ember: #000; --ember-hi: #000; --soul: #000; --soul-hi: #000; }
   body, .page { background: #fff !important; }
-  .content main a.card, .limits, .badge { background: #fff; }
+  .content main a.card, .limits, .badge, .download { background: #fff; }
+  .content main .download a.btn { background: #fff; color: #000; }
   figure.fig { background: #221D17 !important; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
   figure.fig figcaption, figure.fig figcaption b { color: #E8DFCC; }
 }
