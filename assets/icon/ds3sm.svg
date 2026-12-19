@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <title>ds3sm</title>
+  <rect x="0.5" y="0.5" width="63" height="63" rx="13.5" fill="#1E1B17" stroke="#3A342C"/>
+  <g fill="none" stroke-width="3" stroke-linecap="round">
+    <path d="M9.37 21.37A32 32 0 0 1 54.63 21.37" stroke="#5F584D"/>
+    <path d="M15.03 27.03A24 24 0 0 1 48.97 27.03" stroke="#9A9282"/>
+  </g>
+  <path fill="#E07B39" fill-rule="evenodd" d="M32 25c1.9 7.6 9.5 9.5 9.5 19a9.5 9.5 0 0 1-19 0c0-3.8 1.9-5.7 3.8-7.6 0 3.8 1.9 5.7 3.8 5.7 1.9-5.7-1.9-9.5 1.9-17.1zM32 37.25c.95 3.8 4.75 4.75 4.75 9.5a4.75 4.75 0 0 1-9.5 0c0-1.9.95-2.85 1.9-3.8 0 1.9.95 2.85 1.9 2.85.95-2.85-.95-4.75.95-8.55z"/>
+</svg>

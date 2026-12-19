@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 736 400" width="736" height="400" role="img" aria-label="Scatter plot of inflation against distance for 19 peers. Short paths are spread between 2.2 and 3.6; long paths cluster between 1.5 and 2.4; the median line is at 2.05." font-family="'Open Sans','Segoe UI',system-ui,-apple-system,sans-serif" font-size="14" fill="#E8DFCC">
+<line x1="58" y1="342.0" x2="702" y2="342.0" stroke="#E8DFCC" stroke-width="1"/>
+<text x="50.0" y="347.0" text-anchor="end" fill="#A79C86">1×</text>
+<line x1="58" y1="232.7" x2="702" y2="232.7" stroke="#3A332A" stroke-width="1"/>
+<text x="50.0" y="237.7" text-anchor="end" fill="#A79C86">2×</text>
+<line x1="58" y1="123.3" x2="702" y2="123.3" stroke="#3A332A" stroke-width="1"/>
+<text x="50.0" y="128.3" text-anchor="end" fill="#A79C86">3×</text>
+<line x1="58" y1="14.0" x2="702" y2="14.0" stroke="#3A332A" stroke-width="1"/>
+<text x="50.0" y="19.0" text-anchor="end" fill="#A79C86">4×</text>
+<text x="58.0" y="364.0" text-anchor="middle" fill="#A79C86">0</text>
+<text x="165.3" y="364.0" text-anchor="middle" fill="#A79C86">2,000</text>
+<text x="272.7" y="364.0" text-anchor="middle" fill="#A79C86">4,000</text>
+<text x="380.0" y="364.0" text-anchor="middle" fill="#A79C86">6,000</text>
+<text x="487.3" y="364.0" text-anchor="middle" fill="#A79C86">8,000</text>
+<text x="594.7" y="364.0" text-anchor="middle" fill="#A79C86">10,000</text>
+<text x="702.0" y="364.0" text-anchor="middle" fill="#A79C86">12,000</text>
+<text x="380.0" y="390.0" text-anchor="middle" fill="#E8DFCC">Distance to the peer (km)</text>
+<text transform="translate(16 178.0) rotate(-90)" text-anchor="middle" fill="#E8DFCC">Lowest RTT / fiber bound</text>
+<line x1="58" y1="227.2" x2="702" y2="227.2" stroke="#E8DFCC" stroke-width="1.5" stroke-dasharray="6 5"/>
+<text x="235.1" y="219.2" text-anchor="start" fill="#E8DFCC">median 2.05</text>
+<circle cx="125.0" cy="139.7" r="6" fill="#5B9FD0" stroke="#221D17" stroke-width="2"/>
+<circle cx="143.6" cy="145.2" r="6" fill="#5B9FD0" stroke="#221D17" stroke-width="2"/>
+<circle cx="146.7" cy="210.8" r="6" fill="#5B9FD0" stroke="#221D17" stroke-width="2"/>
+<circle cx="166.4" cy="57.7" r="6" fill="#5B9FD0" stroke="#221D17" stroke-width="2"/>
+<circle cx="193.1" cy="117.9" r="6" fill="#5B9FD0" stroke="#221D17" stroke-width="2"/>
+<circle cx="348.1" cy="258.9" r="6" fill="#5B9FD0" stroke="#221D17" stroke-width="2"/>
+<circle cx="475.9" cy="184.6" r="6" fill="#5B9FD0" stroke="#221D17" stroke-width="2"/>
+<circle cx="499.0" cy="286.2" r="6" fill="#5B9FD0" stroke="#221D17" stroke-width="2"/>
+<circle cx="527.4" cy="246.9" r="6" fill="#5B9FD0" stroke="#221D17" stroke-width="2"/>
+<circle cx="531.3" cy="220.6" r="6" fill="#5B9FD0" stroke="#221D17" stroke-width="2"/>
+<circle cx="609.9" cy="233.8" r="6" fill="#5B9FD0" stroke="#221D17" stroke-width="2"/>
+<circle cx="610.8" cy="230.5" r="6" fill="#5B9FD0" stroke="#221D17" stroke-width="2"/>
+<circle cx="610.8" cy="192.2" r="6" fill="#5B9FD0" stroke="#221D17" stroke-width="2"/>
+<circle cx="610.8" cy="263.3" r="6" fill="#5B9FD0" stroke="#221D17" stroke-width="2"/>
+<circle cx="611.0" cy="214.1" r="6" fill="#5B9FD0" stroke="#221D17" stroke-width="2"/>
+<circle cx="648.4" cy="239.2" r="6" fill="#5B9FD0" stroke="#221D17" stroke-width="2"/>
+<circle cx="649.6" cy="267.7" r="6" fill="#5B9FD0" stroke="#221D17" stroke-width="2"/>
+<circle cx="660.4" cy="227.2" r="6" fill="#5B9FD0" stroke="#221D17" stroke-width="2"/>
+<circle cx="660.9" cy="266.6" r="6" fill="#5B9FD0" stroke="#221D17" stroke-width="2"/>
+</svg>

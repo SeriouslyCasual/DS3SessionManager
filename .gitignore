@@ -1,0 +1,49 @@
+# Rust
+/target/
+/target-dev/
+
+# Local run data: holds other players' names and Steam IDs. Never commit.
+/runs/
+# What ds3sm writes beside itself or in its data folder: problem reports,
+# the crash log, the settings files.
+/reports/
+/crash.log
+/crash.log.old
+/crash.new
+/ds3sm.toml
+/ds3sm-actions.toml
+*.sqlite
+*.sqlite3
+*.db
+*.pcap
+*.pcapng
+*.etl
+
+# GeoIP databases (downloaded locally; licence requires attribution, size is large)
+/geo/*.csv
+/geo/*.mmdb
+/geo/*.gz
+
+# Steam runtime files generated next to the binary
+steam_appid.txt
+steam_api64.dll
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Editors / OS
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
+
+# mdBook output
+/docs/book/
+
+# Local-only files (never pushed)
+/private/
+/geo/*.txt
+/dist/
+/target-public/

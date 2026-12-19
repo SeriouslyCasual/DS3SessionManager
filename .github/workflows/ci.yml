@@ -1,0 +1,28 @@
+# Format, lint and test the Rust code on pushes to main and dev, and on pull requests.
+name: CI
+
+on:
+  push:
+    branches: [main, dev]
+    paths-ignore: ["docs/**", "*.md"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      # The default features: the window and the command-line program.
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
+      # No features: the command-line program alone.
+      - run: cargo clippy --all-targets --locked --no-default-features -- -D warnings
+      - run: cargo test --locked --no-default-features

@@ -1,0 +1,106 @@
+[package]
+name = "ds3sm"
+version = "0.1.0"
+edition = "2024"
+description = "DS3SessionManager: real-time connection telemetry for Dark Souls III peer-to-peer sessions"
+license = "MIT"
+repository = "https://github.com/SeriouslyCasual/DS3SessionManager"
+publish = false
+
+[features]
+# The default is the release build: the window and the command-line
+# program, with the game reader and the game actions.
+default = ["actions", "gui"]
+# No features: the command-line program alone, telemetry, block enforcement
+# (firewall rules) and the borderless window. It does not open the game.
+#
+# Game reader: everything that reads the game's memory (read-only): the
+# `game` command, the monitor's character column, the invisible-player
+# alert, the game snapshot tables.
+game = ["windows/Win32_System_Diagnostics_Debug"]
+# Game actions: everything that writes to the game's memory or calls a game
+# function, and the `act` command. Refused when the executable's name says
+# read-only; off for a run without the game reader.
+# WriteProcessMemory is in Win32_System_Diagnostics_Debug, enabled by `game`.
+# Win32_Security: the windows crate gates
+# CreateRemoteThread (proccall.rs, `act leave`) behind it, for its
+# SECURITY_ATTRIBUTES parameter.
+actions = ["game", "windows/Win32_Security"]
+# The window (`ds3sm.exe`, src/bin/ds3sm.rs, src/gui/): egui through eframe.
+# Without it only the command-line program (`ds3sm-cli.exe`) is built.
+# Win32_UI_Controls_Dialogs: Windows' own file dialog, for picking a
+# downloaded GeoLite2 database (Settings, Data).
+# Win32_UI_Input: Raw Input (RegisterRawInputDevices, GetRawInputData), for
+# the hotkeys (Settings, Hotkeys); no hook. Win32_UI_Input_KeyboardAndMouse:
+# GetAsyncKeyState, one check of a hotkey's other keys as it fires.
+# Win32_System_DataExchange: Windows' clipboard (copy and paste; eframe's own
+# clipboard support is left out, with its packages). Win32_System_Memory:
+# the clipboard's memory block, and mapping the system's fonts for other
+# scripts into memory (src/gui/theme.rs).
+# Win32_Security: the windows crate gates CreateFileMappingW behind it, for
+# its SECURITY_ATTRIBUTES parameter (none is passed).
+# Win32_UI_Accessibility: SetWinEventHook, by which the overlay follows the
+# game's window without polling (src/gui/overlay/window.rs).
+# Win32_System_LibraryLoader: GetModuleHandleW, the program's own module for
+# the overlay's window class (src/gui/overlay/window.rs).
+# Win32_Media_Audio: PlaySoundW, for the optional alert sounds
+# (src/gui/sound.rs).
+# bcdec_rs, num-bigint, miniz_oxide: reading the game's own item pictures
+# from the installed game's files (src/gui/gameicons.rs); miniz_oxide also
+# packs the problem report's zip (src/gui/report.rs).
+gui = ["dep:eframe", "windows/Win32_Graphics_Dwm", "windows/Win32_UI_Accessibility", "windows/Win32_Media_Audio", "windows/Win32_System_LibraryLoader", "windows/Win32_System_DataExchange", "windows/Win32_System_Memory", "windows/Win32_Security", "windows/Win32_UI_Controls_Dialogs", "windows/Win32_UI_Input", "windows/Win32_UI_Input_KeyboardAndMouse", "dep:bcdec_rs", "dep:num-bigint", "dep:miniz_oxide"]
+
+# The window program. The command-line program, src/bin/ds3sm-cli.rs, is
+# found by Cargo on its own.
+[[bin]]
+name = "ds3sm"
+path = "src/bin/ds3sm.rs"
+required-features = ["gui"]
+
+[dependencies]
+anyhow = "1.0"
+clap = { version = "4.6", features = ["derive"] }
+serde = { version = "1.0", features = ["derive"] }
+csv = "1.4"
+sha2 = "0.11"
+rusqlite = { version = "0.42", features = ["bundled"] }
+steamworks-sys = "0.13"
+maxminddb = { version = "0.32", features = ["mmap"] }
+ctrlc = "3"
+toml = { version = "1.2", default-features = false, features = ["std", "parse", "display", "serde"] }
+# The window's toolkit (`gui` feature). `glow` is its OpenGL renderer, the
+# lighter of the two eframe offers; no other feature is taken (the fonts
+# are our own, assets/fonts/).
+eframe = { version = "0.38", default-features = false, features = ["glow"], optional = true }
+# BC7 texture decoding, for the game's item pictures (`gui` feature).
+bcdec_rs = { version = "0.2", optional = true }
+# The RSA step that opens the game's archive index (`gui` feature).
+num-bigint = { version = "0.4", optional = true }
+# zlib inflating of the game's compressed files (`gui` feature).
+miniz_oxide = { version = "0.9", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+ferrisetw = "1.2"
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_Networking_WinSock",
+    "Win32_System_Console",
+    # QueryAllTracesW: listing trace sessions, to stop ds3sm's leftovers.
+    "Win32_System_Diagnostics_Etw",
+    # Win32_System_Diagnostics_Debug (ReadProcessMemory) comes with the
+    # `game` feature only.
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_ProcessStatus",
+    # GetSystemDirectoryW: the System32 folder for Windows' own tools
+    # (src/paths.rs), never from the environment.
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+debug = 1
